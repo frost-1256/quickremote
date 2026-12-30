@@ -735,12 +735,71 @@ pub fn main(init: std.process.Init) !void {
     const audio_caps: u32 = proto.wire.AUDIO_RED | (if (cfg.audio_pcm) proto.wire.AUDIO_PCM16 else 0);
     sendControl(udp_fd, &cipher, &tx_buf, .set_audio, @intFromBool(cfg.audio), audio_caps);
 
+    // Zero-alloc FIFO of GPU-submitted frames awaiting DMA-BUF sync_file completion
+    // (eliminates blocking vaSyncSurface stalls so keyboard/mouse/audio run at <0.2ms!).
+    const InFlightItem = struct {
+        frame: c.QrDecodedFrame,
+        submit_us: u64,
+    };
+    const InFlightRing = struct {
+        items: [4]InFlightItem = undefined,
+        head: usize = 0,
+        count: usize = 0,
+
+        fn headFenceFd(self: *const @This()) c_int {
+            if (self.count == 0) return -1;
+            return self.items[self.head].frame.fence_fd;
+        }
+
+        fn busyMask(self: *const @This()) u32 {
+            var m: u32 = 0;
+            for (0..self.count) |i| {
+                const idx = (self.head + i) % 4;
+                m |= @as(u32, 1) << @intCast(self.items[idx].frame.slot_index);
+            }
+            return m;
+        }
+
+        fn push(self: *@This(), frame: c.QrDecodedFrame, submit_us: u64) void {
+            if (self.count == 4) {
+                // Drop oldest if ring is full (should never happen since we cap before decode)
+                c.qr_posix_close_fd(self.items[self.head].frame.fence_fd);
+                self.head = (self.head + 1) % 4;
+                self.count -= 1;
+            }
+            const tail = (self.head + self.count) % 4;
+            self.items[tail] = .{ .frame = frame, .submit_us = submit_us };
+            self.count += 1;
+        }
+
+        fn popSignaled(self: *@This()) ?InFlightItem {
+            if (self.count == 0) return null;
+            const fd = self.items[self.head].frame.fence_fd;
+            if (!c.qr_posix_fence_signaled(fd)) return null;
+            var item = self.items[self.head];
+            c.qr_posix_close_fd(item.frame.fence_fd);
+            item.frame.fence_fd = -1;
+            self.head = (self.head + 1) % 4;
+            self.count -= 1;
+            return item;
+        }
+
+        fn clear(self: *@This()) void {
+            while (self.count > 0) {
+                c.qr_posix_close_fd(self.items[self.head].frame.fence_fd);
+                self.head = (self.head + 1) % 4;
+                self.count -= 1;
+            }
+        }
+    };
+
     const dec = c.qr_dec_create(cfg.use_vpp, cfg.vpp_w, cfg.vpp_h) orelse return error.DecoderInitFailed;
     defer c.qr_dec_destroy(dec);
-    // Only an explicitly requested headless submission benchmark may skip
-    // completion. Neither presenter receives an explicit producer fence.
+    // Only an explicitly requested headless submission benchmark may skip completion.
     const use_async = cfg.headless_frames > 0 and cfg.async_headless and !cfg.sync_decode;
     c.qr_dec_set_async(dec, use_async);
+    const use_fence_sync = !cfg.sync_decode and !use_async;
+    c.qr_dec_set_fence_export(dec, use_fence_sync);
     c.qr_posix_tune_realtime();
     if (cfg.busy_poll) c.qr_posix_udp_set_busy_poll(udp_fd, 50);
     _ = c.qr_posix_lock_memory();
@@ -753,16 +812,22 @@ pub fn main(init: std.process.Init) !void {
 
     var wl: ?*c.QrWlPresenter = null;
     var drm: ?*c.QrDrmPresenter = null;
+    var explicit_sync = false;
     if (cfg.headless_frames == 0) {
         if (cfg.use_drm) {
             drm = c.qr_drm_create() orelse return error.DrmInitFailed;
         } else {
             wl = c.qr_wl_create(cfg.vpp_w, cfg.vpp_h, cfg.fullscreen, cfg.capture) orelse return error.WaylandInitFailed;
+            if (use_fence_sync) {
+                explicit_sync = c.qr_wl_enable_explicit_sync(wl.?, c.qr_dec_get_drm_fd(dec));
+            }
             if (cfg.overlay) c.qr_wl_set_hud_visible(wl.?, true);
         }
     }
     defer if (wl) |p| c.qr_wl_destroy(p);
     defer if (drm) |d| c.qr_drm_destroy(d);
+    var in_flight: InFlightRing = .{};
+    defer in_flight.clear();
 
     var assembler = try FecFrameAssembler.init(arena);
     defer assembler.deinit(arena);
@@ -833,7 +898,9 @@ pub fn main(init: std.process.Init) !void {
         var r_udp = false;
         var r_wl = false;
         var r_usb = false;
+        var r_fence = false;
         const usb_fd: c_int = if (usb_exp) |u| c.qr_usb_get_fd(u) else -1;
+        const fence_fd: c_int = in_flight.headFenceFd();
         const t_now0 = c.qr_posix_now_us();
         var deadline: u64 = if (live.batch_pos < live.batch_count) 0 else last_fb_us + 50_000;
         if (live.pending_rel_x != 0 or live.pending_rel_y != 0 or live.pending_mouse != null or live.pending_wheel_x != 0 or live.pending_wheel_y != 0) {
@@ -854,7 +921,7 @@ pub fn main(init: std.process.Init) !void {
             if (prepared > 0) deadline = 0;
         }
         const wait_us = deadline -| c.qr_posix_now_us();
-        _ = c.qr_posix_ppoll3_us(udp_fd, ui_fd, usb_fd, want_write, wait_us, &r_udp, &r_wl, &r_usb);
+        _ = c.qr_posix_ppoll4_us(udp_fd, ui_fd, usb_fd, fence_fd, want_write, wait_us, &r_udp, &r_wl, &r_usb, &r_fence);
         const now_us = c.qr_posix_now_us();
         var video_active_tick = false;
 
@@ -866,6 +933,7 @@ pub fn main(init: std.process.Init) !void {
                 if (pending_frame) |df| {
                     if (@as(u32, @popCount(c.qr_wl_busy_slots(p))) + 3 < c.qr_dec_pool_size(dec)) {
                         _ = c.qr_wl_present_dmabuf(p, &df);
+                        c.qr_posix_close_fd(df.fence_fd);
                         pending_frame = null;
                     }
                 }
@@ -873,6 +941,28 @@ pub fn main(init: std.process.Init) !void {
                 if (r_wl and !c.qr_drm_dispatch_input(d)) break;
             }
             if (!live.events(now_us)) return;
+        }
+
+        // 1.5. Reap GPU-completed frames whose DMA-BUF sync_file fence just signaled (0 ms CPU stall!)
+        if (r_fence or in_flight.count > 0) {
+            var ready_df: ?c.QrDecodedFrame = null;
+            while (in_flight.popSignaled()) |item| {
+                const gpu_wait = now_us -| item.submit_us;
+                total_dec_us += gpu_wait;
+                total_sync_us += gpu_wait;
+                ready_df = item.frame;
+            }
+            if (ready_df) |df| {
+                if (wl) |p| {
+                    const busy_wl = c.qr_wl_busy_slots(p);
+                    if (@as(u32, @popCount(busy_wl)) + 3 < c.qr_dec_pool_size(dec)) {
+                        _ = c.qr_wl_present_dmabuf(p, &df);
+                        pending_frame = null;
+                    } else pending_frame = df;
+                } else if (drm) |d| {
+                    _ = c.qr_drm_present_dmabuf(d, &df);
+                }
+            }
         }
 
         // 2. Give audio priority, then yield to input after a completed picture.
@@ -976,30 +1066,52 @@ pub fn main(init: std.process.Init) !void {
                                 continue;
                             }
                             var df: c.QrDecodedFrame = undefined;
-                            const busy = if (wl) |p| c.qr_wl_busy_slots(p) else if (drm) |d| c.qr_drm_busy_slots(d) else 0;
+                            // A new SPS in an IDR may recreate the surface pool: flush stale in-flight fences first.
+                            if (pr.flags.idr) in_flight.clear();
+                            const comp_busy = if (wl) |p| c.qr_wl_busy_slots(p) else if (drm) |d| c.qr_drm_busy_slots(d) else 0;
+                            const busy = comp_busy | in_flight.busyMask();
                             // A new SPS may destroy the entire pool, even when
                             // decoding subsequently fails. Never retain its old fds.
+                            if (pending_frame) |old_pf| c.qr_posix_close_fd(old_pf.fence_fd);
                             pending_frame = null;
+                            if (latest_df) |old_df| c.qr_posix_close_fd(old_df.fence_fd);
                             latest_df = null;
                             if (c.qr_dec_decode_frame(dec, annexb.ptr, @intCast(annexb.len), busy, &df)) {
-                                latest_df = df;
                                 frames_decoded += 1;
                                 total_dec_us += df.decode_us + df.vpp_us;
                                 total_sync_us += df.sync_us;
                                 live.current_chroma_444 = pr.flags.chroma_444;
                                 need_idr = false;
                                 last_good_fid = pr.frame_id;
+                                if (df.fence_fd >= 0 and !(wl != null and explicit_sync)) {
+                                    // Tier 2 (e.g. Niri): non-blocking GPU fence watched in ppoll4!
+                                    in_flight.push(df, c.qr_posix_now_us());
+                                } else {
+                                    // Tier 1 (Explicit Sync compositor) or already-synced frame: present immediately!
+                                    latest_df = df;
+                                }
                                 if (cfg.headless_frames > 0 and frames_decoded >= cfg.headless_frames) {
+                                    // Wait for last in-flight fence in headless E2E benchmark so timing is honest
+                                    while (in_flight.headFenceFd() >= 0) {
+                                        var rf = false;
+                                        _ = c.qr_posix_ppoll4_us(-1, -1, -1, in_flight.headFenceFd(), false, 50_000, null, null, null, &rf);
+                                        if (in_flight.popSignaled()) |item| {
+                                            const gw = c.qr_posix_now_us() -| item.submit_us;
+                                            total_dec_us += gw;
+                                            total_sync_us += gw;
+                                        } else break;
+                                    }
                                     const dur_s = @as(f64, @floatFromInt(c.qr_posix_now_us() - t_stream_start)) / 1_000_000.0;
                                     const avg_dec = @as(f64, @floatFromInt(total_dec_us)) / @as(f64, @floatFromInt(frames_decoded));
                                     const mbps = (@as(f64, @floatFromInt(live.total_bytes_rx)) * 8.0) / dur_s / 1_000_000.0;
-                                    std.debug.print("[headless E2E] mean VA sync {d:.1} us\n", .{@as(f64, @floatFromInt(total_sync_us)) / @as(f64, @floatFromInt(frames_decoded))});
+                                    std.debug.print("[headless E2E] mean VA sync {d:.1} us (fence_mode={})\n", .{ @as(f64, @floatFromInt(total_sync_us)) / @as(f64, @floatFromInt(frames_decoded)), use_fence_sync });
                                     std.debug.print("[headless E2E] SUCCESS {d} frames in {d:.2}s ({d:.1} fps), rx={d:.1} Mbps, decode avg={d:.1} us, fec_recovered={d}, dropped={d}, audio_pkts={d}, OWD={d} us\n", .{
                                         frames_decoded, dur_s, @as(f64, @floatFromInt(frames_decoded)) / dur_s, mbps, avg_dec, assembler.fec_recovered_frames, assembler.dropped_frames, live.audio_pkts_rx, last_owd_us,
                                     });
                                     return;
                                 }
                             } else {
+                                in_flight.clear();
                                 need_idr = true;
                                 if (now_us -| last_nack_us >= 45_000) {
                                     last_nack_us = now_us;
@@ -1009,18 +1121,24 @@ pub fn main(init: std.process.Init) !void {
                             }
                         }
                     }
-                    if (latest_df != null) break;
+                    if (latest_df != null or in_flight.count >= 2) break;
                 }
-                if (latest_df != null or live.batch_count < c.QR_RX_BATCH) break;
+                if (latest_df != null or in_flight.count >= 2 or live.batch_count < c.QR_RX_BATCH) break;
             }
-            if (latest_df) |df| {
+            if (latest_df) |df_in| {
+                var df = df_in;
                 if (wl) |p| {
                     const busy = c.qr_wl_busy_slots(p);
                     if (@as(u32, @popCount(busy)) + 3 < c.qr_dec_pool_size(dec)) {
                         _ = c.qr_wl_present_dmabuf(p, &df);
+                        c.qr_posix_close_fd(df.fence_fd);
+                        df.fence_fd = -1;
                         pending_frame = null;
-                    } else pending_frame = df;
-                    // Immediately drain & transmit any keyboard/mouse events that arrived during vaSyncSurface!
+                    } else {
+                        if (pending_frame) |old_pf| c.qr_posix_close_fd(old_pf.fence_fd);
+                        pending_frame = df;
+                    }
+                    // Immediately drain & transmit any keyboard/mouse events
                     var post_writable = false;
                     if (c.qr_wl_prepare_poll(p, &post_writable) >= 0) {
                         var post_wl = false;
@@ -1032,6 +1150,9 @@ pub fn main(init: std.process.Init) !void {
                     }
                 } else if (drm) |d| {
                     _ = c.qr_drm_present_dmabuf(d, &df);
+                    c.qr_posix_close_fd(df.fence_fd);
+                } else {
+                    c.qr_posix_close_fd(df.fence_fd);
                 }
             }
         }

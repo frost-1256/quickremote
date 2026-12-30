@@ -5,6 +5,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include <sys/ioctl.h>
+#include <linux/dma-buf.h>
 
 #include <va/va.h>
 #include <va/va_drm.h>
@@ -668,6 +670,7 @@ struct QrVaHevcDecoder {
     // Optional VeBox / SFC fixed-function HQ scaling (1680x1050 -> 1920x1200 XRGB8888)
     bool        use_vpp;
     bool        async_submit;
+    bool        export_fence;
     void (*service)(void *);
     void *service_ctx;
     bool        need_idr;
@@ -917,6 +920,14 @@ void qr_dec_set_service(QrVaHevcDecoder *dec, void (*service)(void *), void *ctx
 
 void qr_dec_set_async(QrVaHevcDecoder *dec, bool enable) {
     if (dec) dec->async_submit = enable;
+}
+
+void qr_dec_set_fence_export(QrVaHevcDecoder *dec, bool enable) {
+    if (dec) dec->export_fence = enable;
+}
+
+int qr_dec_get_drm_fd(const QrVaHevcDecoder *dec) {
+    return dec ? dec->drm_fd : -1;
 }
 
 uint32_t qr_dec_pool_size(const QrVaHevcDecoder *dec) {
@@ -1583,12 +1594,28 @@ bool qr_dec_decode_frame(
         out_h    = dec->vpp_h;
     }
 
-    // Overlap Wayland input & PipeWire audio servicing while VDBox (+ VeBox) run on GPU
-    if (dec->service) dec->service(dec->service_ctx);
+    int exported_fence_fd = -1;
     const uint64_t sync_start = mono_now_us();
     if (!dec->async_submit) {
-        st = vaSyncSurface(dec->va_dpy, out_slot->surface);
-        if (st != VA_STATUS_SUCCESS) return false;
+        if (dec->export_fence) {
+            struct dma_buf_export_sync_file ex = {
+                .flags = DMA_BUF_SYNC_READ,
+                .fd    = -1,
+            };
+            if (ioctl(out_slot->dmabuf_fd, DMA_BUF_IOCTL_EXPORT_SYNC_FILE, &ex) == 0 && ex.fd >= 0) {
+                exported_fence_fd = ex.fd;
+            } else {
+                // Fallback to synchronous vaSyncSurface if driver/kernel lacks sync_file export
+                if (dec->service) dec->service(dec->service_ctx);
+                st = vaSyncSurface(dec->va_dpy, out_slot->surface);
+                if (st != VA_STATUS_SUCCESS) return false;
+            }
+        } else {
+            // Overlap Wayland input & PipeWire audio servicing while VDBox (+ VeBox) run on GPU
+            if (dec->service) dec->service(dec->service_ctx);
+            st = vaSyncSurface(dec->va_dpy, out_slot->surface);
+            if (st != VA_STATUS_SUCCESS) return false;
+        }
     }
 
     uint64_t t1 = mono_now_us();
@@ -1613,6 +1640,7 @@ bool qr_dec_decode_frame(
     curr_slot->poc    = cur_poc;
 
     out_frame->dmabuf_fd    = out_slot->dmabuf_fd;
+    out_frame->fence_fd     = exported_fence_fd;
     out_frame->width        = out_w;
     out_frame->height       = out_h;
     out_frame->drm_format   = out_slot->drm_format;

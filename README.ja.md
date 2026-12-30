@@ -24,7 +24,7 @@ FFmpeg・WebRTC・Electron・3D コンポジットパイプラインを一切使
 
 - **完全ハードウェア固定機能パイプライン（3D GPU シェーダー負荷 0%）**
   - **ホスト**: イベント駆動 DXGI Desktop Duplication → VRAM 間 `CopyResource` + `Flush()` → NVENC Async HEVC（`P1` 超低遅延、**4:4:4** デスクトップ高精細 ↔ **4:2:0** ゲーム高速モードを `Ctrl+Alt+M` で動的切替）+ WDDM `REALTIME` GPU 優先度ブースト。
-  - **クライアント**: FFmpeg 不使用の自前 HEVC Annex-B パーサ → VA-API VDBox HW デコード → オプションの GPU 直結 VeBox/SFC 高画質スケーリング (`--vpp`) → ゼロコピー DMA-BUF → Wayland Direct Scanout + VRR + `wp_tearing_control_v1`。
+  - **クライアント**: FFmpeg 不使用の自前 HEVC Annex-B パーサ → VA-API VDBox HW デコード → オプションの GPU 直結 VeBox/SFC 高画質スケーリング (`--vpp`) → **ノンブロッキング GPU フェンス Explicit Sync**（`wp_linux_drm_syncobj_v1` + `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` `ppoll` 統合により `vaSyncSurface` の CPU ブロック待ちを完全撤廃！）→ ゼロコピー DMA-BUF → Wayland Direct Scanout + VRR + `wp_tearing_control_v1`。
 - **ns〜µs オーダーの通信・SIMD ホットパス**
   - **Noise_IK (1-RTT)** 相互 X25519 認証 + **インプレース AEGIS-256X2** AEAD（片道 `~145 ns` / `8.0 GB/s`）、VPN 内では暗号二重化を省く **0コピー Plaintext VPN モード**（片道 `0.05 ns`）に対応。
   - **`GF(2^8) / 0x11B` Systematic Cauchy Reed-Solomon FEC**:

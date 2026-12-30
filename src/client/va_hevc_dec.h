@@ -12,6 +12,7 @@ extern "C" {
 
 typedef struct {
     int      dmabuf_fd;       // Owned by decoder pool (do NOT close)
+    int      fence_fd;        // Optional exported DMA-BUF sync_file fd (caller must close if >= 0; -1 if already synced)
     uint32_t width;
     uint32_t height;
     uint32_t drm_format;      // DRM_FORMAT_NV12 / XYUV8888 / XRGB8888 ...
@@ -35,6 +36,9 @@ QrVaHevcDecoder *qr_dec_create(bool use_vpp_hq_scale, uint32_t vpp_out_w, uint32
 void             qr_dec_destroy(QrVaHevcDecoder *dec);
 // Only for headless submission benchmarks without a DMA-BUF consumer.
 void             qr_dec_set_async(QrVaHevcDecoder *dec, bool enable);
+// Export DMA-BUF sync_file fence right after vaEndPicture (non-blocking GPU completion for Explicit Sync / ppoll)
+void             qr_dec_set_fence_export(QrVaHevcDecoder *dec, bool enable);
+int              qr_dec_get_drm_fd(const QrVaHevcDecoder *dec);
 void qr_dec_set_service(QrVaHevcDecoder *dec, void (*service)(void *), void *ctx);
 
 // Decodes one Annex-B access unit (containing optional VPS/SPS/PPS + 1..N slice NALs).

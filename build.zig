@@ -68,6 +68,7 @@ pub fn build(b: *std.Build) void {
             .{ .xml = "unstable/relative-pointer/relative-pointer-unstable-v1.xml", .name = "relative-pointer-unstable-v1" },
             .{ .xml = "unstable/pointer-constraints/pointer-constraints-unstable-v1.xml", .name = "pointer-constraints-unstable-v1" },
             .{ .xml = "staging/tearing-control/tearing-control-v1.xml", .name = "tearing-control-v1" },
+            .{ .xml = "staging/linux-drm-syncobj/linux-drm-syncobj-v1.xml", .name = "linux-drm-syncobj-v1" },
         };
         for (wl_protocols) |wp| {
             const xml_path = b.fmt("{s}/{s}", .{ wl_proto_dir, wp.xml });

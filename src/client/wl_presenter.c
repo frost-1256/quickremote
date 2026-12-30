@@ -15,6 +15,7 @@
 #include <netinet/in.h>
 #include <linux/input-event-codes.h>
 
+#include <xf86drm.h>
 #include <wayland-client.h>
 #include "xdg-shell-client-protocol.h"
 #include "linux-dmabuf-v1-client-protocol.h"
@@ -24,6 +25,7 @@
 #include "relative-pointer-unstable-v1-client-protocol.h"
 #include "pointer-constraints-unstable-v1-client-protocol.h"
 #include "tearing-control-v1-client-protocol.h"
+#include "linux-drm-syncobj-v1-client-protocol.h"
 
 #include "wl_presenter.h"
 
@@ -38,6 +40,10 @@ typedef struct {
     uint64_t          mod;
     bool              busy;
     uint32_t          generation;
+    // Explicit sync release timeline (wp_linux_drm_syncobj_v1)
+    uint32_t                              rel_syncobj;
+    struct wp_linux_drm_syncobj_timeline_v1 *rel_timeline;
+    uint64_t                              rel_point;
 } CachedBuffer;
 
 static void buffer_release(void *data, struct wl_buffer *buffer) {
@@ -78,6 +84,14 @@ struct QrWlPresenter {
     struct zwp_locked_pointer_v1                     *locked_ptr;
     struct wp_tearing_control_manager_v1             *tearing_mgr;
     struct wp_tearing_control_v1                     *tearing_ctrl;
+    struct wp_linux_drm_syncobj_manager_v1           *syncobj_mgr;
+    struct wp_linux_drm_syncobj_surface_v1           *syncobj_surface;
+    struct wp_linux_drm_syncobj_timeline_v1          *acq_timeline;
+    int                                               sync_drm_fd;
+    uint32_t                                          acq_syncobj;
+    uint32_t                                          tmp_syncobj;
+    uint64_t                                          acq_point;
+    bool                                              explicit_sync;
 
     struct wl_surface    *surface;
     struct wp_viewport   *viewport;
@@ -776,6 +790,8 @@ static void on_reg_global(void *data, struct wl_registry *reg, uint32_t name, co
         p->ptr_constraints = (struct zwp_pointer_constraints_v1 *)wl_registry_bind(reg, name, &zwp_pointer_constraints_v1_interface, 1);
     } else if (strcmp(iface, "wp_tearing_control_manager_v1") == 0) {
         p->tearing_mgr = (struct wp_tearing_control_manager_v1 *)wl_registry_bind(reg, name, &wp_tearing_control_manager_v1_interface, 1);
+    } else if (strcmp(iface, "wp_linux_drm_syncobj_manager_v1") == 0) {
+        p->syncobj_mgr = (struct wp_linux_drm_syncobj_manager_v1 *)wl_registry_bind(reg, name, &wp_linux_drm_syncobj_manager_v1_interface, 1);
     }
 }
 static void on_reg_remove(void *d, struct wl_registry *r, uint32_t n) { (void)d; (void)r; (void)n; }
@@ -795,6 +811,7 @@ QrWlPresenter *qr_wl_create(uint32_t initial_w, uint32_t initial_h, bool fullscr
     p->repeat_delay_ms = 300;
     p->cur_shm_fd      = -1;
     p->hud_shm_fd      = -1;
+    p->sync_drm_fd     = -1;
     for (int i = 0; i < QR_MAX_BUF_CACHE; i++) p->buf_cache[i].fd = -1;
 
     p->display = wl_display_connect(NULL);
@@ -903,7 +920,14 @@ void qr_wl_destroy(QrWlPresenter *p) {
     if (p->hud_shm_fd >= 0) close(p->hud_shm_fd);
     for (int i = 0; i < QR_MAX_BUF_CACHE; i++) {
         if (p->buf_cache[i].buf) wl_buffer_destroy(p->buf_cache[i].buf);
+        if (p->buf_cache[i].rel_timeline) wp_linux_drm_syncobj_timeline_v1_destroy(p->buf_cache[i].rel_timeline);
+        if (p->buf_cache[i].rel_syncobj && p->sync_drm_fd >= 0) drmSyncobjDestroy(p->sync_drm_fd, p->buf_cache[i].rel_syncobj);
     }
+    if (p->acq_timeline)    wp_linux_drm_syncobj_timeline_v1_destroy(p->acq_timeline);
+    if (p->syncobj_surface) wp_linux_drm_syncobj_surface_v1_destroy(p->syncobj_surface);
+    if (p->syncobj_mgr)     wp_linux_drm_syncobj_manager_v1_destroy(p->syncobj_mgr);
+    if (p->acq_syncobj && p->sync_drm_fd >= 0) drmSyncobjDestroy(p->sync_drm_fd, p->acq_syncobj);
+    if (p->tmp_syncobj && p->sync_drm_fd >= 0) drmSyncobjDestroy(p->sync_drm_fd, p->tmp_syncobj);
     if (p->shortcuts_inh)   zwp_keyboard_shortcuts_inhibitor_v1_destroy(p->shortcuts_inh);
     if (p->tearing_ctrl)    wp_tearing_control_v1_destroy(p->tearing_ctrl);
     if (p->xdg_toplevel)    xdg_toplevel_destroy(p->xdg_toplevel);
@@ -1210,10 +1234,89 @@ bool qr_wl_pop_event(QrWlPresenter *p, QrWlEvent *out_ev) {
     return true;
 }
 
+bool qr_wl_enable_explicit_sync(QrWlPresenter *p, int drm_fd) {
+    if (!p || !p->syncobj_mgr || !p->surface || drm_fd < 0) return false;
+    if (p->explicit_sync) return true;
+
+    uint32_t acq_handle = 0, tmp_handle = 0;
+    if (drmSyncobjCreate(drm_fd, 0, &acq_handle) != 0) return false;
+    if (drmSyncobjCreate(drm_fd, 0, &tmp_handle) != 0) {
+        drmSyncobjDestroy(drm_fd, acq_handle);
+        return false;
+    }
+    int acq_fd = -1;
+    if (drmSyncobjHandleToFD(drm_fd, acq_handle, &acq_fd) != 0 || acq_fd < 0) {
+        drmSyncobjDestroy(drm_fd, tmp_handle);
+        drmSyncobjDestroy(drm_fd, acq_handle);
+        return false;
+    }
+    struct wp_linux_drm_syncobj_timeline_v1 *acq_tl =
+        wp_linux_drm_syncobj_manager_v1_import_timeline(p->syncobj_mgr, acq_fd);
+    close(acq_fd);
+    if (!acq_tl) {
+        drmSyncobjDestroy(drm_fd, tmp_handle);
+        drmSyncobjDestroy(drm_fd, acq_handle);
+        return false;
+    }
+    struct wp_linux_drm_syncobj_surface_v1 *ss =
+        wp_linux_drm_syncobj_manager_v1_get_surface(p->syncobj_mgr, p->surface);
+    if (!ss) {
+        wp_linux_drm_syncobj_timeline_v1_destroy(acq_tl);
+        drmSyncobjDestroy(drm_fd, tmp_handle);
+        drmSyncobjDestroy(drm_fd, acq_handle);
+        return false;
+    }
+
+    // Create per-slot release timelines
+    for (int i = 0; i < QR_MAX_BUF_CACHE; i++) {
+        uint32_t rh = 0;
+        int rfd = -1;
+        if (drmSyncobjCreate(drm_fd, 0, &rh) != 0 ||
+            drmSyncobjHandleToFD(drm_fd, rh, &rfd) != 0 || rfd < 0) {
+            if (rh) drmSyncobjDestroy(drm_fd, rh);
+            for (int j = 0; j < i; j++) {
+                if (p->buf_cache[j].rel_timeline) wp_linux_drm_syncobj_timeline_v1_destroy(p->buf_cache[j].rel_timeline);
+                if (p->buf_cache[j].rel_syncobj) drmSyncobjDestroy(drm_fd, p->buf_cache[j].rel_syncobj);
+                p->buf_cache[j].rel_timeline = NULL;
+                p->buf_cache[j].rel_syncobj = 0;
+            }
+            wp_linux_drm_syncobj_surface_v1_destroy(ss);
+            wp_linux_drm_syncobj_timeline_v1_destroy(acq_tl);
+            drmSyncobjDestroy(drm_fd, tmp_handle);
+            drmSyncobjDestroy(drm_fd, acq_handle);
+            return false;
+        }
+        p->buf_cache[i].rel_syncobj  = rh;
+        p->buf_cache[i].rel_timeline = wp_linux_drm_syncobj_manager_v1_import_timeline(p->syncobj_mgr, rfd);
+        p->buf_cache[i].rel_point    = 0;
+        close(rfd);
+    }
+
+    p->sync_drm_fd     = drm_fd;
+    p->acq_syncobj     = acq_handle;
+    p->tmp_syncobj     = tmp_handle;
+    p->acq_timeline    = acq_tl;
+    p->syncobj_surface = ss;
+    p->acq_point       = 0;
+    p->explicit_sync   = true;
+    fprintf(stderr, "[wayland] Explicit Sync active (wp_linux_drm_syncobj_v1)\n");
+    return true;
+}
+
 uint32_t qr_wl_busy_slots(const QrWlPresenter *p) {
     uint32_t mask = 0;
-    for (unsigned i = 0; i < QR_MAX_BUF_CACHE; ++i)
-        if (p->buf_cache[i].busy) mask |= 1u << i;
+    for (unsigned i = 0; i < QR_MAX_BUF_CACHE; ++i) {
+        CachedBuffer *cb = (CachedBuffer *)&p->buf_cache[i];
+        if (!cb->busy) continue;
+        if (p->explicit_sync && cb->rel_point > 0 && cb->rel_syncobj != 0) {
+            if (drmSyncobjTimelineWait(p->sync_drm_fd, &cb->rel_syncobj, &cb->rel_point, 1, 0,
+                                       DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL) == 0) {
+                cb->busy = false;
+                continue;
+            }
+        }
+        mask |= 1u << i;
+    }
     return mask;
 }
 
@@ -1304,6 +1407,20 @@ bool qr_wl_present_dmabuf(QrWlPresenter *p, const QrDecodedFrame *frame) {
     cb->busy = true;
     wl_surface_attach(p->surface, cb->buf, 0, 0);
     wl_surface_damage_buffer(p->surface, 0, 0, (int32_t)frame->width, (int32_t)frame->height);
+    if (p->explicit_sync && p->syncobj_surface && p->acq_timeline && cb->rel_timeline) {
+        uint64_t acq_pt = ++p->acq_point;
+        if (frame->fence_fd >= 0 &&
+            drmSyncobjImportSyncFile(p->sync_drm_fd, p->tmp_syncobj, frame->fence_fd) == 0) {
+            (void)drmSyncobjTransfer(p->sync_drm_fd, p->acq_syncobj, acq_pt, p->tmp_syncobj, 0, 0);
+        } else {
+            (void)drmSyncobjTimelineSignal(p->sync_drm_fd, &p->acq_syncobj, &acq_pt, 1);
+        }
+        uint64_t rel_pt = ++cb->rel_point;
+        wp_linux_drm_syncobj_surface_v1_set_acquire_point(
+            p->syncobj_surface, p->acq_timeline, (uint32_t)(acq_pt >> 32), (uint32_t)(acq_pt & 0xFFFFFFFFu));
+        wp_linux_drm_syncobj_surface_v1_set_release_point(
+            p->syncobj_surface, cb->rel_timeline, (uint32_t)(rel_pt >> 32), (uint32_t)(rel_pt & 0xFFFFFFFFu));
+    }
     wl_surface_commit(p->surface);
     wl_display_flush(p->display);
     return true;
@@ -1395,9 +1512,13 @@ int qr_posix_poll2(int fd0, int fd1, int timeout_ms, bool *r0, bool *r1) {
 }
 
 int qr_posix_ppoll3_us(int udp_fd, int wl_fd, int usb_fd, bool want_write, uint64_t timeout_us, bool *r_udp, bool *r_wl, bool *r_usb) {
-    struct pollfd fds[3];
+    return qr_posix_ppoll4_us(udp_fd, wl_fd, usb_fd, -1, want_write, timeout_us, r_udp, r_wl, r_usb, NULL);
+}
+
+int qr_posix_ppoll4_us(int udp_fd, int wl_fd, int usb_fd, int fence_fd, bool want_write, uint64_t timeout_us, bool *r_udp, bool *r_wl, bool *r_usb, bool *r_fence) {
+    struct pollfd fds[4];
     int nfds = 0;
-    int idx_udp = -1, idx_wl = -1, idx_usb = -1;
+    int idx_udp = -1, idx_wl = -1, idx_usb = -1, idx_fence = -1;
     if (udp_fd >= 0) {
         idx_udp = nfds++;
         fds[idx_udp].fd = udp_fd; fds[idx_udp].events = POLLIN; fds[idx_udp].revents = 0;
@@ -1411,15 +1532,31 @@ int qr_posix_ppoll3_us(int udp_fd, int wl_fd, int usb_fd, bool want_write, uint6
         // Linux usbfs signals completed async URBs with POLLOUT!
         fds[idx_usb].fd = usb_fd; fds[idx_usb].events = POLLOUT; fds[idx_usb].revents = 0;
     }
+    if (fence_fd >= 0) {
+        idx_fence = nfds++;
+        // DMA-BUF sync_file signals GPU decode/VPP completion with POLLIN!
+        fds[idx_fence].fd = fence_fd; fds[idx_fence].events = POLLIN; fds[idx_fence].revents = 0;
+    }
     const struct timespec timeout = {
         .tv_sec = (time_t)(timeout_us / 1000000),
         .tv_nsec = (long)(timeout_us % 1000000) * 1000,
     };
     int ret = ppoll(fds, (nfds_t)nfds, &timeout, NULL);
-    if (r_udp) *r_udp = (ret > 0 && idx_udp >= 0 && (fds[idx_udp].revents & POLLIN) != 0);
-    if (r_wl)  *r_wl  = (ret > 0 && idx_wl  >= 0 && (fds[idx_wl].revents  & (POLLIN | POLLERR | POLLHUP | POLLNVAL)) != 0);
-    if (r_usb) *r_usb = (ret > 0 && idx_usb >= 0 && (fds[idx_usb].revents & (POLLOUT | POLLERR | POLLHUP)) != 0);
+    if (r_udp)   *r_udp   = (ret > 0 && idx_udp   >= 0 && (fds[idx_udp].revents   & POLLIN) != 0);
+    if (r_wl)    *r_wl    = (ret > 0 && idx_wl    >= 0 && (fds[idx_wl].revents    & (POLLIN | POLLERR | POLLHUP | POLLNVAL)) != 0);
+    if (r_usb)   *r_usb   = (ret > 0 && idx_usb   >= 0 && (fds[idx_usb].revents   & (POLLOUT | POLLERR | POLLHUP)) != 0);
+    if (r_fence) *r_fence = (ret > 0 && idx_fence >= 0 && (fds[idx_fence].revents & (POLLIN | POLLERR | POLLHUP)) != 0);
     return ret;
+}
+
+bool qr_posix_fence_signaled(int fence_fd) {
+    if (fence_fd < 0) return true;
+    struct pollfd pfd = { .fd = fence_fd, .events = POLLIN, .revents = 0 };
+    return poll(&pfd, 1, 0) > 0;
+}
+
+void qr_posix_close_fd(int fd) {
+    if (fd >= 0) close(fd);
 }
 
 uint64_t qr_posix_now_us(void) {

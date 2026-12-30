@@ -55,6 +55,9 @@ uint64_t qr_wl_next_repeat_us(const QrWlPresenter *p, uint64_t now_us);
 void     qr_wl_tick_repeat(QrWlPresenter *p, uint64_t now_us);
 bool     qr_wl_pop_event(QrWlPresenter *p, QrWlEvent *out_ev);
 
+// Enable Wayland wp_linux_drm_syncobj_v1 Explicit Sync if compositor supports it (returns true when active)
+bool qr_wl_enable_explicit_sync(QrWlPresenter *p, int drm_fd);
+
 // Zero-copy DMA-BUF present (caches wl_buffer per decoder pool slot)
 bool qr_wl_present_dmabuf(QrWlPresenter *p, const QrDecodedFrame *frame);
 
@@ -79,6 +82,9 @@ int      qr_posix_udp_recv_batch(int fd, uint8_t *buf, uint32_t stride, QrRxInfo
 void     qr_posix_udp_accept_peer(const QrRxInfo *info);
 int      qr_posix_poll2(int fd0, int fd1, int timeout_ms, bool *r0, bool *r1);
 int      qr_posix_ppoll3_us(int udp_fd, int wl_fd, int usb_fd, bool want_write, uint64_t timeout_us, bool *r_udp, bool *r_wl, bool *r_usb);
+int      qr_posix_ppoll4_us(int udp_fd, int wl_fd, int usb_fd, int fence_fd, bool want_write, uint64_t timeout_us, bool *r_udp, bool *r_wl, bool *r_usb, bool *r_fence);
+bool     qr_posix_fence_signaled(int fence_fd);
+void     qr_posix_close_fd(int fd);
 uint64_t qr_posix_now_us(void);
 bool     qr_posix_lock_memory(void);
 void     qr_posix_tune_realtime(void);

@@ -24,7 +24,7 @@ QuickRemote is intentionally specialized for maximum speed and minimum latency r
 
 - **Zero-Copy Video Pipeline (0% 3D GPU Shader Load)**
   - **Host**: Event-driven DXGI Desktop Duplication → VRAM-to-VRAM `CopyResource` + `Flush()` → NVENC Async HEVC (`P1` Ultra-Low-Latency, **4:4:4** desktop crispness & **4:2:0** fast game mode switchable live with `Ctrl+Alt+M`) + WDDM `REALTIME` GPU priority (`D3DKMTSetProcessSchedulingPriorityClass` + `IDXGIDevice::SetGPUThreadPriority(+7)`).
-  - **Client**: Custom FFmpeg-less HEVC Annex-B bitstream parser → VA-API VDBox hardware decode → optional GPU-chained VeBox/SFC HQ scaling (`--vpp`) → Zero-Copy DMA-BUF → Wayland Direct Scanout + VRR + `wp_tearing_control_v1`.
+  - **Client**: Custom FFmpeg-less HEVC Annex-B bitstream parser → VA-API VDBox hardware decode → optional GPU-chained VeBox/SFC HQ scaling (`--vpp`) → **Non-blocking GPU Fence Explicit Sync** (`wp_linux_drm_syncobj_v1` + `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` `ppoll` fallback, eliminating `vaSyncSurface` CPU stalls!) → Zero-Copy DMA-BUF → Wayland Direct Scanout + VRR + `wp_tearing_control_v1`.
 - **Sub-µs / ns Protocol & SIMD Hot Paths**
   - **Noise_IK (1-RTT)** mutual X25519 authentication + **in-place AEGIS-256X2** AEAD (`~145 ns` one-way, `~8.0 GB/s`) or **0-copy Plaintext VPN mode** (`0.05 ns` one-way inside Tailscale/WireGuard).
   - **Systematic Cauchy Reed-Solomon FEC** over `GF(2^8) / 0x11B`:
