@@ -1,0 +1,17 @@
+.{
+    .name = .quickremote,
+    .version = "0.1.0",
+    .dependencies = .{
+        .nanoui = .{
+            .url = "git+https://github.com/justrach/nanoui?ref=v0.16.3#f4d5dab2a139a18201bd31e8bc4654211ef8f4a3",
+            .hash = "nanoui-0.16.3-we0KMawDjgBepC3zrMiqZshAuFnYDSYZhLXkQaiSG60I",
+        },
+    },
+    .fingerprint = 0x882a24aa8268dc4c,
+    .minimum_zig_version = "0.17.1",
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}

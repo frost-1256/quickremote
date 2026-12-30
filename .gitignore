@@ -1,0 +1,11 @@
+.zig-cache/
+zig-out/
+zig-pkg/
+*.o
+*.exe
+*.pdb
+*.key
+*.pub
+__pycache__/
+result
+result-*

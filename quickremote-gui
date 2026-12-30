@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export QUICKREMOTE_CLIENT_BIN="${ROOT_DIR}/zig-out/bin/quickremote-client"
+# Use GTK3 + Cairo CPU renderer for zero OpenGL/GPU glitches and 0% 3D GPU overhead
+export NANOUI_GTK=3
+export NANOUI_RENDERER=cpu
+
+if command -v nix >/dev/null 2>&1 && [ -f "${ROOT_DIR}/flake.nix" ]; then
+    exec nix develop "${ROOT_DIR}" --command "${ROOT_DIR}/zig-out/bin/quickremote-gui" "$@"
+else
+    exec "${ROOT_DIR}/zig-out/bin/quickremote-gui" "$@"
+fi
