@@ -35,6 +35,7 @@ const CliConfig = struct {
     audio: bool = true,
     audio_pcm: bool = false,
     busy_poll: bool = false,
+    ultra_low_latency: bool = false,
     overlay: bool = false,
     sync_decode: bool = false,
     async_headless: bool = false,
@@ -78,6 +79,10 @@ fn parseArgs(args: []const [:0]const u8) CliConfig {
         } else if (std.mem.eql(u8, a, "--audio-pcm")) {
             cfg.audio_pcm = true;
         } else if (std.mem.eql(u8, a, "--busy-poll")) {
+            cfg.busy_poll = true;
+        } else if (std.mem.eql(u8, a, "--ull") or std.mem.eql(u8, a, "--ultra-low-latency")) {
+            cfg.ultra_low_latency = true;
+            cfg.initial_chroma_444 = false;
             cfg.busy_poll = true;
         } else if (std.mem.eql(u8, a, "--overlay")) {
             cfg.overlay = true;
@@ -143,6 +148,7 @@ fn printUsage() void {
         \\  --no-audio            Disable PipeWire audio streaming
         \\  --audio-pcm           Request 0-ns uncompressed 48kHz PCM16 audio (LAN)
         \\  --busy-poll           Enable Linux SO_BUSY_POLL (50 us) on UDP socket
+        \\  --ull                 Ultra-Low-Latency mode (4:2:0, 9Mbps cap, 25% FEC, <0.8ms pace, direct decode)
         \\  --overlay             Show performance HUD on startup (toggle: Ctrl+Alt+O)
         \\  --plaintext-vpn       Skip inner AEAD inside an encrypted VPN (e.g. Tailscale)
         \\  --keygen <prefix>     Generate X25519 keypair (<prefix>.key / <prefix>.pub)
@@ -729,10 +735,15 @@ pub fn main(init: std.process.Init) !void {
         proto.fec.has_avx2_gfni,
     });
 
-    if (cfg.initial_chroma_444) |want_444| {
+    if (cfg.ultra_low_latency) {
+        // Ultra-Low-Latency mode trades peak bitrate & VPP scaling for minimum possible latency & stutter
+        sendControl(udp_fd, &cipher, &tx_buf, .set_low_latency, 1, 9_000);
+        std.debug.print("[client] Ultra-Low-Latency mode ON (4:2:0, 9Mbps cap, 25% FEC, direct decode, busy-poll)\n", .{});
+    } else if (cfg.initial_chroma_444) |want_444| {
         sendControl(udp_fd, &cipher, &tx_buf, .set_chroma_444, @intFromBool(want_444), 0);
     }
-    const audio_caps: u32 = proto.wire.AUDIO_RED | (if (cfg.audio_pcm) proto.wire.AUDIO_PCM16 else 0);
+    const want_pcm = cfg.audio_pcm and !cfg.ultra_low_latency;
+    const audio_caps: u32 = proto.wire.AUDIO_RED | (if (want_pcm) proto.wire.AUDIO_PCM16 else 0);
     sendControl(udp_fd, &cipher, &tx_buf, .set_audio, @intFromBool(cfg.audio), audio_caps);
 
     // Zero-alloc FIFO of GPU-submitted frames awaiting DMA-BUF sync_file completion
@@ -793,7 +804,8 @@ pub fn main(init: std.process.Init) !void {
         }
     };
 
-    const dec = c.qr_dec_create(cfg.use_vpp, cfg.vpp_w, cfg.vpp_h) orelse return error.DecoderInitFailed;
+    const eff_vpp = cfg.use_vpp and !cfg.ultra_low_latency;
+    const dec = c.qr_dec_create(eff_vpp, cfg.vpp_w, cfg.vpp_h) orelse return error.DecoderInitFailed;
     defer c.qr_dec_destroy(dec);
     // Only an explicitly requested headless submission benchmark may skip completion.
     const use_async = cfg.headless_frames > 0 and cfg.async_headless and !cfg.sync_decode;
@@ -1048,9 +1060,10 @@ pub fn main(init: std.process.Init) !void {
                             last_owd_us = owd.onPacket(last_server_ts_us, live.recv_us);
                         }
                         const chunk = opened.plaintext[proto.wire.VIDEO_HEADER_SIZE..];
+                        const nack_cd_us: u64 = if (cfg.ultra_low_latency) 30_000 else 45_000;
                         var pr = assembler.pushShard(vh, chunk);
                         while (true) : (pr = assembler.popReady()) {
-                            if (pr.dropped_prev_frame and !pr.flags.idr and now_us -| last_nack_us >= 45_000) {
+                            if (pr.dropped_prev_frame and !pr.flags.idr and now_us -| last_nack_us >= nack_cd_us) {
                                 last_nack_us = now_us;
                                 sendFeedback(udp_fd, &cipher, &tx_buf, last_good_fid, vh.frame_id | 1, last_owd_us, 50, last_server_ts_us);
                                 sendFeedback(udp_fd, &cipher, &tx_buf, last_good_fid, vh.frame_id | 1, last_owd_us, 50, last_server_ts_us);
@@ -1058,7 +1071,7 @@ pub fn main(init: std.process.Init) !void {
                             const annexb = pr.frame orelse break;
                             if (!pr.flags.idr and (need_idr or pr.frame_id != last_good_fid +% 1)) {
                                 need_idr = true;
-                                if (now_us -| last_nack_us >= 45_000) {
+                                if (now_us -| last_nack_us >= nack_cd_us) {
                                     last_nack_us = now_us;
                                     sendFeedback(udp_fd, &cipher, &tx_buf, last_good_fid, pr.frame_id | 1, last_owd_us, 50, last_server_ts_us);
                                     sendFeedback(udp_fd, &cipher, &tx_buf, last_good_fid, pr.frame_id | 1, last_owd_us, 50, last_server_ts_us);
@@ -1204,7 +1217,7 @@ pub fn main(init: std.process.Init) !void {
                     var hud_txt: [96]u8 = @splat(0);
                     _ = std.fmt.bufPrint(&hud_txt, "{d}FPS | {s} | DEC {d}.{d}MS | OWD {d}.{d}MS | {d}.{d}MBPS | FEC {d} | {s} | {s}", .{
                         fps,
-                        if (live.current_chroma_444) "4:4:4" else "4:2:0",
+                        if (cfg.ultra_low_latency) "ULL" else if (live.current_chroma_444) "4:4:4" else "4:2:0",
                         dec_10 / 10,
                         dec_10 % 10,
                         owd_10 / 10,

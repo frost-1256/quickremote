@@ -381,10 +381,12 @@ static bool init_nvenc(QrServerEngine *eng, const QrEncoderConfig *cfg) {
         hevc->sliceMode     = 0;
         hevc->sliceModeData = 0;
     }
-    // Explicit BT.709 Full Range VUI so Intel VA-API decodes exact colors
+    // Explicit BT.709 Limited Range (16-235) VUI:
+    // Matches Wayland/DRM default YUV DMA-BUF range (preventing black crush in direct NV12/XYUV mode)
+    // AND is read automatically by VA-API VeBox VPP for exact 1:1 RGB expansion.
     hevc->hevcVUIParameters.videoSignalTypePresentFlag = 1;
     hevc->hevcVUIParameters.videoFormat                = 5; // unspecified
-    hevc->hevcVUIParameters.videoFullRangeFlag         = 1;
+    hevc->hevcVUIParameters.videoFullRangeFlag         = 0; // Limited (16-235)
     hevc->hevcVUIParameters.colourDescriptionPresentFlag = 1;
     hevc->hevcVUIParameters.colourPrimaries            = 1; // BT.709
     hevc->hevcVUIParameters.transferCharacteristics    = 1; // BT.709

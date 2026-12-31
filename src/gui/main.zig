@@ -101,6 +101,7 @@ const JsonProfile = struct {
 const JsonConfig = struct {
     selected_profile: usize = 0,
     chroma_444: bool = true,
+    ultra_low_latency: bool = false,
     fullscreen: bool = true,
     capture: bool = true,
     audio: bool = true,
@@ -228,7 +229,7 @@ const AppState = struct {
         defer parsed.deinit();
 
         const jc = parsed.value;
-        s.chroma_idx = if (jc.chroma_444) 0 else 1;
+        s.chroma_idx = if (jc.ultra_low_latency) 2 else if (jc.chroma_444) 0 else 1;
         s.fullscreen = jc.fullscreen;
         s.capture = jc.capture;
         s.audio = jc.audio;
@@ -275,6 +276,7 @@ const AppState = struct {
         const jc: JsonConfig = .{
             .selected_profile = s.selected,
             .chroma_444 = (s.chroma_idx == 0),
+            .ultra_low_latency = (s.chroma_idx == 2),
             .fullscreen = s.fullscreen,
             .capture = s.capture,
             .audio = s.audio,
@@ -503,7 +505,7 @@ const AppState = struct {
         argv_list.append(s.gpa, s.gpa.dupe(u8, p.hostSlice()) catch return) catch return;
         argv_list.append(s.gpa, "--port") catch return;
         argv_list.append(s.gpa, port_s) catch return;
-        argv_list.append(s.gpa, if (s.chroma_idx == 0) "--444" else "--420") catch return;
+        argv_list.append(s.gpa, if (s.chroma_idx == 2) "--ull" else if (s.chroma_idx == 0) "--444" else "--420") catch return;
         if (s.fullscreen) argv_list.append(s.gpa, "--fullscreen") catch return;
         if (s.capture) argv_list.append(s.gpa, "--capture") catch return;
         if (!s.audio) argv_list.append(s.gpa, "--no-audio") catch return;
@@ -700,7 +702,7 @@ const AppState = struct {
                 defer ctrls.end();
 
                 const prev_ch = s.chroma_idx;
-                _ = kit.tabs(c, &.{ "高精細 4:4:4", "高速 4:2:0" }, &s.chroma_idx, .{ .variant = .segmented, .size = .md });
+                _ = kit.tabs(c, &.{ "高精細 4:4:4", "高速 4:2:0", "極限低遅延" }, &s.chroma_idx, .{ .variant = .segmented, .size = .md });
                 if (s.chroma_idx != prev_ch) s.saveConfig();
 
                 // Clean option chip bar

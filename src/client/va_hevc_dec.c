@@ -173,6 +173,9 @@ typedef struct {
     uint8_t  high_precision_offsets_enabled_flag;
     uint8_t  persistent_rice_adaptation_enabled_flag;
     uint8_t  cabac_bypass_alignment_enabled_flag;
+
+    // VUI color metadata (prevents Limited/Full range black crush in VPP)
+    uint8_t  video_full_range_flag;
 } HevcSps;
 
 typedef struct {
@@ -409,13 +412,14 @@ static void skip_hrd_parameters(BitReader *br, bool common_inf, uint32_t max_sub
     }
 }
 
-static void skip_vui_parameters(BitReader *br, uint32_t max_sub_layers_minus1) {
+static void parse_vui_parameters(BitReader *br, uint32_t max_sub_layers_minus1, HevcSps *sps) {
     if (br_read_u1(br)) { // aspect_ratio_info_present_flag
         if (br_read_bits(br, 8) == 255) { (void)br_read_bits(br, 32); }
     }
     if (br_read_u1(br)) (void)br_read_u1(br); // overscan
     if (br_read_u1(br)) { // video_signal_type_present_flag
-        (void)br_read_bits(br, 4); // video_format + video_full_range_flag
+        (void)br_read_bits(br, 3); // video_format
+        sps->video_full_range_flag = (uint8_t)br_read_u1(br);
         if (br_read_u1(br)) (void)br_read_bits(br, 24); // colour_description
     }
     if (br_read_u1(br)) { (void)br_read_ue(br); (void)br_read_ue(br); } // chroma_loc
@@ -520,7 +524,7 @@ static bool parse_sps(const uint8_t *nal, uint32_t len, HevcSps *sps) {
     sps->strong_intra_smoothing_enabled_flag = (uint8_t)br_read_u1(&br);
 
     if (br_read_u1(&br)) { // vui_parameters_present_flag
-        skip_vui_parameters(&br, max_sub_layers_minus1);
+        parse_vui_parameters(&br, max_sub_layers_minus1, sps);
     }
     if (br_read_u1(&br)) { // sps_extension_present_flag
         uint8_t range_ext = (uint8_t)br_read_u1(&br);
@@ -1572,6 +1576,9 @@ bool qr_dec_decode_frame(
         vpp.filter_flags           = VA_FILTER_SCALING_HQ;
         vpp.surface_color_standard = VAProcColorStandardBT709;
         vpp.output_color_standard  = VAProcColorStandardBT709;
+        vpp.input_color_properties.color_range =
+            dec->sps.video_full_range_flag ? VA_SOURCE_RANGE_FULL : VA_SOURCE_RANGE_REDUCED;
+        vpp.output_color_properties.color_range = VA_SOURCE_RANGE_FULL;
 
         VABufferID vbuf = VA_INVALID_ID;
         if (vaCreateBuffer(dec->va_dpy, dec->vpp_ctx, VAProcPipelineParameterBufferType, sizeof(vpp), 1, &vpp, &vbuf) != VA_STATUS_SUCCESS) {

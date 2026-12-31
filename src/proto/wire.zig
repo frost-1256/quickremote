@@ -201,6 +201,7 @@ pub const ControlCommand = enum(u8) {
     force_idr = 3,
     set_bitrate_kbps = 4,
     set_audio = 5,
+    set_low_latency = 6,
     _,
 };
 

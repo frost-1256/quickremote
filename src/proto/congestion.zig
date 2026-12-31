@@ -91,6 +91,9 @@ pub const BitrateController = struct {
     /// so we hold steady instead of oscillating in a bufferbloat sawtooth.
     ceiling_bps: u32 = 80_000_000,
     has_ceiling: bool = false,
+    /// Ultra-Low-Latency mode: tighter queue thresholds (10ms/35ms) + 25% FEC floor
+    /// to eliminate Wi-Fi bufferbloat and frame-drop stutters at the cost of bitrate.
+    low_latency: bool = false,
     /// Holdoff ticks (50 ms each) before ramping bitrate back up after backoff
     hold_samples: u8 = 0,
     /// Cooldown ticks (50 ms each) between consecutive queue-delay cuts so one
@@ -116,10 +119,13 @@ pub const BitrateController = struct {
         has_nack: bool,
     ) Action {
         const old_br = self.target_bitrate_bps;
+        const severe_thresh: i32 = if (self.low_latency) 35_000 else 50_000;
+        const high_thresh: i32 = if (self.low_latency) 10_000 else 14_000;
+        const clean_thresh: i32 = if (self.low_latency) 5_000 else 7_000;
 
         if (self.backoff_cooldown > 0) self.backoff_cooldown -= 1;
-        self.severe_samples = if (queuing_delay_us > 50_000) self.severe_samples +| 1 else 0;
-        self.high_samples = if (queuing_delay_us > 14_000) self.high_samples +| 1 else 0;
+        self.severe_samples = if (queuing_delay_us > severe_thresh) self.severe_samples +| 1 else 0;
+        self.high_samples = if (queuing_delay_us > high_thresh) self.high_samples +| 1 else 0;
 
         if (has_nack or loss_permille >= 20) {
             self.target_bitrate_bps = @max(self.min_bitrate_bps, old_br - old_br / 4);
@@ -131,7 +137,7 @@ pub const BitrateController = struct {
             self.severe_samples = 0;
             self.clean_samples = 0;
         } else if (self.severe_samples >= 3 and self.backoff_cooldown == 0) {
-            // Heavy standing bufferbloat (>50 ms for 150 ms): cut once, then wait 400 ms to observe drain!
+            // Heavy standing bufferbloat: cut once, then wait 400 ms to observe drain!
             self.target_bitrate_bps = @max(self.min_bitrate_bps, old_br - old_br / 5);
             self.ceiling_bps = @max(self.min_bitrate_bps, @as(u32, @intCast((@as(u64, old_br) * 88) / 100)));
             self.has_ceiling = true;
@@ -141,7 +147,7 @@ pub const BitrateController = struct {
             self.severe_samples = 0;
             self.clean_samples = 0;
         } else if (self.high_samples >= 4 and self.backoff_cooldown == 0) {
-            // Early persistent queuing (>14 ms for 200 ms): gentle backoff BEFORE any packet loss occurs!
+            // Early persistent queuing: gentle backoff BEFORE any packet loss occurs!
             self.target_bitrate_bps = @max(self.min_bitrate_bps, old_br - old_br / 10);
             self.ceiling_bps = @max(self.min_bitrate_bps, @as(u32, @intCast((@as(u64, old_br) * 93) / 100)));
             self.has_ceiling = true;
@@ -149,7 +155,7 @@ pub const BitrateController = struct {
             self.backoff_cooldown = 8;
             self.high_samples = 0;
             self.clean_samples = 0;
-        } else if (queuing_delay_us < 7_000 and loss_permille == 0 and !has_nack) {
+        } else if (queuing_delay_us < clean_thresh and loss_permille == 0 and !has_nack) {
             if (self.hold_samples > 0) {
                 self.hold_samples -= 1;
             } else {
@@ -175,10 +181,11 @@ pub const BitrateController = struct {
         }
 
         // Adaptive FEC parity target: cover observed loss + headroom, capped at 30%
+        const fec_floor: u16 = if (self.low_latency) 250 else if (loss_permille == 0) @as(u16, 0) else @as(u16, 50);
         const desired_fec: u16 = @min(
             300,
             @max(
-                if (loss_permille == 0) @as(u16, 0) else @as(u16, 50),
+                fec_floor,
                 @as(u16, @min(loss_permille, 1000)) * 2 + @as(u16, max_burst_loss) * 25,
             ),
         );
@@ -206,12 +213,17 @@ pub const BitrateController = struct {
 /// Micro-burst packet count for Windows USO / Wi-Fi AP friendliness.
 /// Uses 6-8 pkt bursts on P-frames (keeping total pacing ~2.2 ms for low input lag
 /// while cutting peak burst >2x vs 16-pkt floods) and 4-pkt bursts on recovery IDRs.
-pub fn burstSizeForRate(packets: usize, bitrate_bps: u32, is_idr: bool) usize {
+pub fn burstSizeForMode(packets: usize, bitrate_bps: u32, is_idr: bool, low_latency: bool) usize {
     if (is_idr) return 4;
+    if (low_latency) return std.math.clamp((packets + 1) / 2, 6, 10);
     if (bitrate_bps >= 35_000_000) {
         return std.math.clamp((packets + 3) / 4, 8, 12);
     }
     return std.math.clamp((packets + 4) / 5, 6, 8);
+}
+
+pub fn burstSizeForRate(packets: usize, bitrate_bps: u32, is_idr: bool) usize {
+    return burstSizeForMode(packets, bitrate_bps, is_idr, false);
 }
 
 /// Legacy single-arg burstSize kept for compatibility
@@ -220,15 +232,27 @@ pub fn burstSize(packets: usize) usize {
 }
 
 /// Adaptive inter-burst pacing gap (us) tuned for minimal glass-to-glass input lag:
-/// bounds total P-frame spread to <= 2.2 ms (vs 7.6 ms!) and IDR spread to <= 6.0 ms.
-pub fn pacingGapUs(bitrate_bps: u32, burst_bytes: usize, num_gaps: usize, is_idr: bool) u32 {
+/// Standard: <= 2.2 ms P-frame / <= 6.0 ms IDR.
+/// Ultra-Low-Latency (--ull): <= 0.8 ms P-frame / <= 3.5 ms IDR (tiny ~14KB frames!).
+pub fn pacingGapUsForMode(bitrate_bps: u32, burst_bytes: usize, num_gaps: usize, is_idr: bool, low_latency: bool) u32 {
     if (num_gaps == 0) return 0;
     const pacing_bps: u64 = std.math.clamp(@as(u64, bitrate_bps) * 2, 20_000_000, 200_000_000);
     const ideal_us: u64 = (@as(u64, burst_bytes) * 8 * 1_000_000) / pacing_bps;
-    const max_span_us: u64 = if (is_idr) 6_000 else 2_200;
-    const max_gap_us: u64 = if (is_idr) 1_000 else 550;
-    const cap_us: u64 = @max(@as(u64, 250), max_span_us / @as(u64, num_gaps));
-    return @intCast(std.math.clamp(ideal_us, 250, @min(max_gap_us, cap_us)));
+    const max_span_us: u64 = if (is_idr)
+        (if (low_latency) @as(u64, 3_500) else @as(u64, 6_000))
+    else
+        (if (low_latency) @as(u64, 800) else @as(u64, 2_200));
+    const max_gap_us: u64 = if (is_idr)
+        (if (low_latency) @as(u64, 600) else @as(u64, 1_000))
+    else
+        (if (low_latency) @as(u64, 300) else @as(u64, 550));
+    const min_gap_us: u64 = if (low_latency) 200 else 250;
+    const cap_us: u64 = @max(min_gap_us, max_span_us / @as(u64, num_gaps));
+    return @intCast(std.math.clamp(ideal_us, min_gap_us, @min(max_gap_us, cap_us)));
+}
+
+pub fn pacingGapUs(bitrate_bps: u32, burst_bytes: usize, num_gaps: usize, is_idr: bool) u32 {
+    return pacingGapUsForMode(bitrate_bps, burst_bytes, num_gaps, is_idr, false);
 }
 
 test "OwdEstimator detects standing bufferbloat without decaying to zero" {
@@ -290,4 +314,6 @@ test "Wi-Fi burst bounds and bitrate-aware pacing" {
     try std.testing.expectEqual(@as(usize, 4), burstSizeForRate(80, 20_000_000, true));
     const gap = pacingGapUs(16_000_000, 6 * 1200, 5, false);
     try std.testing.expect(gap >= 250 and gap <= 1_000);
+    const ull_gap = pacingGapUsForMode(8_000_000, 8 * 1200, 1, false, true);
+    try std.testing.expect(ull_gap >= 200 and ull_gap <= 300);
 }

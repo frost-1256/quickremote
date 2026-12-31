@@ -202,6 +202,7 @@ const SharedSession = struct {
 
     // Lock-free hot control flags
     has_client: std.atomic.Value(bool) = .init(false),
+    low_latency: std.atomic.Value(bool) = .init(false),
     audio_red: std.atomic.Value(bool) = .init(false),
     audio_pcm: std.atomic.Value(bool) = .init(false),
     audio_enabled: std.atomic.Value(bool) = .init(true),
@@ -390,12 +391,15 @@ fn rxInputThread(sh: *SharedSession) void {
                 bc.hold_samples = 0;
                 bc.backoff_cooldown = 0;
                 bc.has_ceiling = false;
+                bc.low_latency = false;
+                bc.max_bitrate_bps = 25_000_000;
                 bc.ceiling_bps = bc.max_bitrate_bps;
                 bc.target_bitrate_bps = sh.cfg.bitrate_bps;
                 bc.fec_permille = sh.cfg.fec_permille;
 
                 sh.acquire();
                 sh.peer = from;
+                sh.low_latency.store(false, .release);
                 sh.audio_red.store(false, .release);
                 sh.audio_pcm.store(false, .release);
                 sh.tx_cipher = res.cipher;
@@ -501,9 +505,10 @@ fn rxInputThread(sh: *SharedSession) void {
                     if (opened.plaintext.len == @sizeOf(proto.wire.FeedbackPayload)) {
                         const fb = std.mem.bytesToValue(proto.wire.FeedbackPayload, opened.plaintext[0..@sizeOf(proto.wire.FeedbackPayload)]);
                         const has_nack = (fb.nack_frame_id != 0);
+                        const nack_dedup_us: u64 = if (bc.low_latency) 30_000 else 50_000;
                         // A broken prediction chain can generate redundant NACKs
-                        // before the replacement IDR crosses the WAN; dedup within 50 ms.
-                        if (has_nack and c.qr_win_now_us() -| last_nack_us < 50_000) continue;
+                        // before the replacement IDR crosses the WAN; dedup within 30/50 ms.
+                        if (has_nack and c.qr_win_now_us() -| last_nack_us < nack_dedup_us) continue;
                         // Keepalive reports during idle repeat the same video
                         // timestamp. They are not independent queue samples.
                         if (!has_nack and last_feedback_echo == fb.echo_send_ts_us) continue;
@@ -512,10 +517,11 @@ fn rxInputThread(sh: *SharedSession) void {
                         if (act.bitrate_changed) {
                             sh.desired_bitrate_bps.store(act.new_bitrate_bps, .release);
                         }
-                        sh.desired_fec_permille.store(@max(sh.cfg.fec_permille, act.fec_permille), .release);
+                        const min_fec = if (bc.low_latency) @max(sh.cfg.fec_permille, @as(u16, 250)) else sh.cfg.fec_permille;
+                        sh.desired_fec_permille.store(@max(min_fec, act.fec_permille), .release);
                         if (has_nack) {
                             const now = c.qr_win_now_us();
-                            if (now -| last_nack_us >= 50_000) {
+                            if (now -| last_nack_us >= nack_dedup_us) {
                                 last_nack_us = now;
                                 sh.force_idr.store(true, .release);
                             }
@@ -551,6 +557,28 @@ fn rxInputThread(sh: *SharedSession) void {
                                     if (ctrl.arg0 != 0) "ON" else "OFF",
                                     if (ctrl.arg1 & proto.wire.AUDIO_PCM16 != 0) "PCM16 0-ns" else "Opus 5ms",
                                 });
+                            },
+                            .set_low_latency => {
+                                const on = (ctrl.arg0 != 0);
+                                sh.low_latency.store(on, .release);
+                                bc.low_latency = on;
+                                if (on) {
+                                    const cap_bps: u32 = if (ctrl.arg1 >= 2_000 and ctrl.arg1 <= 25_000) ctrl.arg1 * 1000 else 9_000_000;
+                                    bc.max_bitrate_bps = cap_bps;
+                                    bc.ceiling_bps = cap_bps;
+                                    bc.has_ceiling = false;
+                                    bc.target_bitrate_bps = @min(bc.target_bitrate_bps, @min(cap_bps, @as(u32, 7_000_000)));
+                                    sh.desired_bitrate_bps.store(bc.target_bitrate_bps, .release);
+                                    sh.desired_chroma_444.store(false, .release);
+                                    sh.desired_fec_permille.store(@max(sh.cfg.fec_permille, @as(u16, 250)), .release);
+                                    sh.force_idr.store(true, .release);
+                                    std.debug.print("[server] Control: Ultra-Low-Latency ON (4:2:0, cap={d}Mbps, fec=25%, pace<=0.8ms)\n", .{cap_bps / 1_000_000});
+                                } else {
+                                    bc.max_bitrate_bps = 25_000_000;
+                                    bc.ceiling_bps = 25_000_000;
+                                    bc.has_ceiling = false;
+                                    std.debug.print("[server] Control: Ultra-Low-Latency OFF\n", .{});
+                                }
                             },
                             else => {},
                         }
@@ -1022,7 +1050,7 @@ pub fn main(init: std.process.Init) !void {
                 continue;
             }
         } else if (cap_st == c.QR_CAP_OK_FRAME) {
-            refine_remaining = 2;
+            refine_remaining = if (shared.low_latency.load(.acquire)) 0 else 2;
         }
         if (cap_st == c.QR_CAP_ERROR) {
             shared.force_idr.store(true, .release);
@@ -1081,8 +1109,9 @@ pub fn main(init: std.process.Init) !void {
             continue;
         }
 
+        const is_ull = shared.low_latency.load(.acquire);
         const num_blocks = (total_data_pkts + proto.fec.MAX_DATA_SHARDS - 1) / proto.fec.MAX_DATA_SHARDS;
-        const base_fec_permille = shared.desired_fec_permille.load(.acquire);
+        const base_fec_permille = if (is_ull) @max(shared.desired_fec_permille.load(.acquire), @as(u16, 250)) else shared.desired_fec_permille.load(.acquire);
         // Protect recovery IDRs with extra parity so a burst drop never forces a 2nd IDR freeze!
         const fec_permille: u16 = if (frame.is_idr and base_fec_permille > 0)
             @min(@as(u16, 350), base_fec_permille + base_fec_permille / 2)
@@ -1100,9 +1129,9 @@ pub fn main(init: std.process.Init) !void {
             @min(num_blocks * proto.fec.MAX_PARITY_SHARDS, (total_data_pkts * fec_permille + 999) / 1000 + num_blocks * 2)
         else
             0);
-        const burst = @min(@as(usize, 16), proto.congestion.burstSizeForRate(total_est_pkts, applied_bitrate, frame.is_idr));
+        const burst = @min(@as(usize, 16), proto.congestion.burstSizeForMode(total_est_pkts, applied_bitrate, frame.is_idr, is_ull));
         const num_bursts = (total_est_pkts + burst - 1) / burst;
-        const pace_gap_us = proto.congestion.pacingGapUs(applied_bitrate, burst * video_wire_len, if (num_bursts > 1) num_bursts - 1 else 0, frame.is_idr);
+        const pace_gap_us = proto.congestion.pacingGapUsForMode(applied_bitrate, burst * video_wire_len, if (num_bursts > 1) num_bursts - 1 else 0, frame.is_idr, is_ull);
         var uso_count: usize = 0;
         var global_shard_idx: usize = 0;
         const pace_t0 = c.qr_win_now_us();
@@ -1112,7 +1141,7 @@ pub fn main(init: std.process.Init) !void {
             const blocks_left = num_blocks - bi;
             const data_pkts = (rem_data + blocks_left - 1) / blocks_left;
             const use_fec = (fec_permille > 0);
-            const min_parity: usize = if (frame.is_idr) 4 else 2;
+            const min_parity: usize = if (frame.is_idr) (if (is_ull) 5 else 4) else (if (is_ull) 3 else 2);
             const parity_pkts: usize = if (use_fec)
                 @min(proto.fec.MAX_PARITY_SHARDS, @max(min_parity, (data_pkts * fec_permille + 999) / 1000))
             else
