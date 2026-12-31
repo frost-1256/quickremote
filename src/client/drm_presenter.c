@@ -438,7 +438,12 @@ bool qr_drm_dispatch_input(QrDrmPresenter *p) {
             struct libinput_event_pointer *pe = libinput_event_get_pointer_event(ev);
             uint32_t btn = libinput_event_pointer_get_button(pe);
             bool down = (libinput_event_pointer_get_button_state(pe) == LIBINPUT_BUTTON_STATE_PRESSED);
-            uint16_t mask = (btn == BTN_LEFT) ? 1 : (btn == BTN_RIGHT) ? 2 : (btn == BTN_MIDDLE) ? 4 : 0;
+            uint16_t mask = (btn == BTN_LEFT) ? 1
+                          : (btn == BTN_RIGHT) ? 2
+                          : (btn == BTN_MIDDLE) ? 4
+                          : (btn == BTN_SIDE || btn == BTN_BACK) ? 8
+                          : (btn == BTN_EXTRA || btn == BTN_FORWARD) ? 16
+                          : 0;
             if (mask) push_ev(p, (QrWlEvent){ .type = QR_WL_EV_MOUSE_BUTTON, .code = mask, .flags = down ? 1 : 0 });
         } else if (t == LIBINPUT_EVENT_POINTER_SCROLL_WHEEL || t == LIBINPUT_EVENT_POINTER_SCROLL_FINGER) {
             struct libinput_event_pointer *pe = libinput_event_get_pointer_event(ev);

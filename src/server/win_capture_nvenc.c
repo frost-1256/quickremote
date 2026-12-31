@@ -996,19 +996,23 @@ void qr_win_inject_mouse_button(uint16_t button_mask, bool down) {
 
 void qr_win_inject_mouse_button_at(uint16_t button_mask, bool down, bool has_abs, int32_t norm_x, int32_t norm_y) {
     DWORD btn_flag = 0;
-    if (button_mask & 1)      btn_flag = down ? MOUSEEVENTF_LEFTDOWN   : MOUSEEVENTF_LEFTUP;
-    else if (button_mask & 2) btn_flag = down ? MOUSEEVENTF_RIGHTDOWN  : MOUSEEVENTF_RIGHTUP;
-    else if (button_mask & 4) btn_flag = down ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP;
+    DWORD mouse_data = 0;
+    if (button_mask & 1)       btn_flag = down ? MOUSEEVENTF_LEFTDOWN   : MOUSEEVENTF_LEFTUP;
+    else if (button_mask & 2)  btn_flag = down ? MOUSEEVENTF_RIGHTDOWN  : MOUSEEVENTF_RIGHTUP;
+    else if (button_mask & 4)  btn_flag = down ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP;
+    else if (button_mask & 8)  { btn_flag = down ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP; mouse_data = XBUTTON1; }
+    else if (button_mask & 16) { btn_flag = down ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP; mouse_data = XBUTTON2; }
     else return;
     if (has_abs) {
         INPUT ins[2];
         memset(ins, 0, sizeof(ins));
-        ins[0].type       = INPUT_MOUSE;
-        ins[0].mi.dx      = norm_x;
-        ins[0].mi.dy      = norm_y;
-        ins[0].mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
-        ins[1].type       = INPUT_MOUSE;
-        ins[1].mi.dwFlags = btn_flag;
+        ins[0].type         = INPUT_MOUSE;
+        ins[0].mi.dx        = norm_x;
+        ins[0].mi.dy        = norm_y;
+        ins[0].mi.dwFlags   = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
+        ins[1].type         = INPUT_MOUSE;
+        ins[1].mi.dwFlags   = btn_flag;
+        ins[1].mi.mouseData = mouse_data;
         if (SendInput(2, ins, sizeof(INPUT)) == 2) return;
         if (qr_win_switch_input_desktop()) {
             if (SendInput(2, ins, sizeof(INPUT)) == 2) return;
@@ -1021,8 +1025,9 @@ void qr_win_inject_mouse_button_at(uint16_t button_mask, bool down, bool has_abs
     } else {
         INPUT in;
         memset(&in, 0, sizeof(in));
-        in.type       = INPUT_MOUSE;
-        in.mi.dwFlags = btn_flag;
+        in.type         = INPUT_MOUSE;
+        in.mi.dwFlags   = btn_flag;
+        in.mi.mouseData = mouse_data;
         send_input_checked(&in);
     }
 }

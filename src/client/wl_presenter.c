@@ -553,6 +553,8 @@ static void on_ptr_button(void *data, struct wl_pointer *ptr, uint32_t serial, u
     if (button == BTN_LEFT) mask = 1;
     else if (button == BTN_RIGHT) mask = 2;
     else if (button == BTN_MIDDLE) mask = 4;
+    else if (button == BTN_SIDE || button == BTN_BACK) mask = 8;      // XBUTTON1 (Back)
+    else if (button == BTN_EXTRA || button == BTN_FORWARD) mask = 16; // XBUTTON2 (Forward)
     else return;
     uint8_t flags = (state == WL_POINTER_BUTTON_STATE_PRESSED) ? 1 : 0;
     int32_t bx = 0, by = 0;
