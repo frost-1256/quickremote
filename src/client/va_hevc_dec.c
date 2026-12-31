@@ -1634,17 +1634,20 @@ bool qr_dec_decode_frame(
                     vaDestroyBuffer(dec->va_dpy, dec->cb_buf);
                     dec->cb_buf = VA_INVALID_ID;
                 }
+                // Highlight-preserving Shadow Lift (B ~= 127*(1-C)):
+                // Lifts dark shadow tones (0 -> ~20 / ~36) while pinning Y=255 at 255
+                // so bright whites and light-gray UI elements NEVER clip/blow out!
                 VAProcFilterParameterBufferColorBalance cb[3];
                 memset(cb, 0, sizeof(cb));
                 cb[0].type   = VAProcFilterColorBalance;
                 cb[0].attrib = VAProcColorBalanceBrightness;
-                cb[0].value  = (dec->shadow_boost == 1) ? 12.0f : 22.0f;
+                cb[0].value  = (dec->shadow_boost == 1) ? 10.0f : 18.0f;
                 cb[1].type   = VAProcFilterColorBalance;
                 cb[1].attrib = VAProcColorBalanceContrast;
-                cb[1].value  = (dec->shadow_boost == 1) ? 1.22f : 1.35f;
+                cb[1].value  = (dec->shadow_boost == 1) ? 0.92f : 0.86f;
                 cb[2].type   = VAProcFilterColorBalance;
                 cb[2].attrib = VAProcColorBalanceSaturation;
-                cb[2].value  = (dec->shadow_boost == 1) ? 1.08f : 1.12f;
+                cb[2].value  = (dec->shadow_boost == 1) ? 1.05f : 1.08f;
                 if (vaCreateBuffer(dec->va_dpy, dec->vpp_ctx, VAProcFilterParameterBufferType,
                                    sizeof(VAProcFilterParameterBufferColorBalance), 3, cb, &dec->cb_buf) == VA_STATUS_SUCCESS) {
                     dec->cb_level = dec->shadow_boost;
