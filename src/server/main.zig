@@ -938,22 +938,34 @@ pub fn main(init: std.process.Init) !void {
 
     var display_awake: bool = false;
     var access_lost_streak: u32 = 0;
+    var cap_err_streak: u32 = 0;
+    var idr_wait_start_us: u64 = 0;
+    var idr_reacquired: bool = false;
     var last_wake_us: u64 = 0;
 
     while (true) {
-        if (!shared.has_client.load(.acquire)) {
+        const now_loop = c.qr_win_now_us();
+        const last_rx = shared.last_rx_us.load(.acquire);
+        const client_timed_out = (last_rx != 0 and (now_loop -| last_rx) >= 15_000_000);
+        if (!shared.has_client.load(.acquire) or client_timed_out) {
+            if (client_timed_out and shared.has_client.swap(false, .acq_rel)) {
+                std.debug.print("[server] Client idle timeout (15s) -> pausing capture & releasing display wake lock\n", .{});
+            }
             if (display_awake) {
                 c.qr_win_set_display_awake(false);
                 display_awake = false;
             }
             access_lost_streak = 0;
+            cap_err_streak = 0;
+            idr_wait_start_us = 0;
+            idr_reacquired = false;
             c.qr_win_sleep_us(20_000);
             continue;
         }
         if (!display_awake) {
             c.qr_win_set_display_awake(true);
             display_awake = true;
-            last_wake_us = c.qr_win_now_us();
+            last_wake_us = now_loop;
         }
 
         // Refresh local cipher/peer only when handshake or roaming occurred
@@ -1006,6 +1018,7 @@ pub fn main(init: std.process.Init) !void {
         var cap_st = c.qr_engine_capture_and_encode(eng, capture_wait, want_idr, &frame, &cur);
 
         if (cap_st == c.QR_CAP_ACCESS_LOST) {
+            cap_err_streak = 0;
             const now_al = c.qr_win_now_us();
             if (now_al -| last_wake_us >= 800_000) {
                 c.qr_win_wake_display();
@@ -1027,13 +1040,25 @@ pub fn main(init: std.process.Init) !void {
         }
         access_lost_streak = 0;
         if (cap_st == c.QR_CAP_TIMEOUT) {
+            cap_err_streak = 0;
             // Progressive VFR Refinement: send 2 crisp P-frames after motion stops, then 0 bps idle
             if (want_idr) {
                 // If monitor just woke or desktop is static with staging_valid=false, nudge DWM for a frame!
                 const now_to = c.qr_win_now_us();
+                if (idr_wait_start_us == 0) idr_wait_start_us = now_to;
                 if (now_to -| last_wake_us >= 500_000) {
                     c.qr_win_wake_display();
                     last_wake_us = now_to;
+                }
+                if (!idr_reacquired and now_to -| idr_wait_start_us >= 2_000_000) {
+                    idr_reacquired = true;
+                    std.debug.print("[server] Initial IDR stalled >2s -> reacquiring DXGI duplication\n", .{});
+                    _ = c.qr_engine_reacquire_duplication(eng);
+                    _ = shared.desktop_gen.fetchAdd(1, .release);
+                }
+                if (now_to -| idr_wait_start_us >= 4_500_000) {
+                    std.debug.print("[server] Initial IDR stalled >4.5s -> exiting for clean service respawn\n", .{});
+                    return error.CaptureStalled;
                 }
                 shared.force_idr.store(true, .release);
                 continue;
@@ -1050,9 +1075,20 @@ pub fn main(init: std.process.Init) !void {
                 continue;
             }
         } else if (cap_st == c.QR_CAP_OK_FRAME) {
+            cap_err_streak = 0;
+            idr_wait_start_us = 0;
+            idr_reacquired = false;
             refine_remaining = if (shared.low_latency.load(.acquire)) 0 else 2;
         }
         if (cap_st == c.QR_CAP_ERROR) {
+            cap_err_streak += 1;
+            if (cap_err_streak == 1 or (cap_err_streak % 25) == 0) {
+                std.debug.print("[server] Capture/encode error (streak={d})\n", .{cap_err_streak});
+            }
+            if (cap_err_streak >= 100) {
+                std.debug.print("[server] Capture/encode error streak={d} -> exiting for clean service respawn\n", .{cap_err_streak});
+                return error.CaptureEngineError;
+            }
             shared.force_idr.store(true, .release);
             c.qr_win_sleep_us(10_000);
             continue;
@@ -1093,7 +1129,19 @@ pub fn main(init: std.process.Init) !void {
             }
         }
 
-        if (cap_st == c.QR_CAP_OK_CURSOR_ONLY) continue;
+        if (cap_st == c.QR_CAP_OK_CURSOR_ONLY) {
+            cap_err_streak = 0;
+            if (want_idr) {
+                const now_co = c.qr_win_now_us();
+                if (idr_wait_start_us == 0) idr_wait_start_us = now_co;
+                shared.force_idr.store(true, .release);
+                if (now_co -| idr_wait_start_us >= 4_500_000) {
+                    std.debug.print("[server] Capture stuck cursor-only waiting for IDR >4.5s -> exiting for clean service respawn\n", .{});
+                    return error.CaptureStalled;
+                }
+            }
+            continue;
+        }
 
         defer c.qr_engine_unlock_bitstream(eng);
         const bs = frame.bitstream[0..frame.bitstream_len];

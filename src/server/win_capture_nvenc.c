@@ -728,7 +728,15 @@ QrCaptureStatus qr_engine_capture_and_encode(
     QrCursorState  *out_cursor
 ) {
     if (!eng || !eng->dupl) return QR_CAP_ACCESS_LOST;
-    if (!eng->encoder || !drain_late_picture(eng, 50)) return QR_CAP_ERROR;
+    if (!eng->encoder || !drain_late_picture(eng, 50)) {
+        static uint64_t last_enc_err_us = 0;
+        uint64_t now = qr_win_now_us();
+        if (now - last_enc_err_us >= 2000000ULL) {
+            last_enc_err_us = now;
+            fprintf(stderr, "[server] capture skipped: encoder=%p pending=%p\n", eng->encoder, eng->pending_input);
+        }
+        return QR_CAP_ERROR;
+    }
     if (out_cursor) memset(out_cursor, 0, sizeof(*out_cursor));
     if (eng->bitstream_locked) qr_engine_unlock_bitstream(eng);
 
@@ -741,9 +749,24 @@ QrCaptureStatus qr_engine_capture_and_encode(
     if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
         if (!force_idr || !eng->staging_valid) return QR_CAP_TIMEOUT;
         // On forced IDR (e.g. fresh client connect), re-encode the last staging texture!
-    } else if (hr == DXGI_ERROR_ACCESS_LOST) {
+    } else if (hr == DXGI_ERROR_ACCESS_LOST ||
+               hr == E_ACCESSDENIED ||
+               hr == DXGI_ERROR_SESSION_DISCONNECTED ||
+               hr == DXGI_ERROR_INVALID_CALL) {
+        static uint64_t last_al_us = 0;
+        uint64_t now = qr_win_now_us();
+        if (hr != DXGI_ERROR_ACCESS_LOST && now - last_al_us >= 2000000ULL) {
+            last_al_us = now;
+            fprintf(stderr, "[server] AcquireNextFrame lost/invalid: 0x%08lx -> reacquire\n", (unsigned long)hr);
+        }
         return QR_CAP_ACCESS_LOST;
     } else if (FAILED(hr)) {
+        static uint64_t last_hr_us = 0;
+        uint64_t now = qr_win_now_us();
+        if (now - last_hr_us >= 2000000ULL) {
+            last_hr_us = now;
+            fprintf(stderr, "[server] AcquireNextFrame failed: 0x%08lx\n", (unsigned long)hr);
+        }
         return QR_CAP_ERROR;
     } else {
         if (out_cursor) extract_cursor(eng, &fi, out_cursor);
@@ -758,30 +781,54 @@ QrCaptureStatus qr_engine_capture_and_encode(
             return QR_CAP_TIMEOUT;
         }
 
-        ID3D11Texture2D *frame_tex = NULL;
-        hr = IDXGIResource_QueryInterface(res, &QR_IID_ID3D11Texture2D, (void **)&frame_tex);
-        IDXGIResource_Release(res);
-        if (FAILED(hr) || !frame_tex) {
+        if (!res) {
             IDXGIOutputDuplication_ReleaseFrame(eng->dupl);
-            return QR_CAP_ERROR;
-        }
+            if (!force_idr || !eng->staging_valid) {
+                if (out_cursor && (out_cursor->pos_changed || out_cursor->shape_changed)) {
+                    return QR_CAP_OK_CURSOR_ONLY;
+                }
+                return QR_CAP_TIMEOUT;
+            }
+            // Fall through to re-encode existing staging texture as forced IDR
+        } else {
+            ID3D11Texture2D *frame_tex = NULL;
+            hr = IDXGIResource_QueryInterface(res, &QR_IID_ID3D11Texture2D, (void **)&frame_tex);
+            IDXGIResource_Release(res);
+            if (FAILED(hr) || !frame_tex) {
+                IDXGIOutputDuplication_ReleaseFrame(eng->dupl);
+                static uint64_t last_qi_us = 0;
+                uint64_t now = qr_win_now_us();
+                if (now - last_qi_us >= 2000000ULL) {
+                    last_qi_us = now;
+                    fprintf(stderr, "[server] QueryInterface(ID3D11Texture2D) failed: 0x%08lx\n", (unsigned long)hr);
+                }
+                return QR_CAP_ERROR;
+            }
 
-        D3D11_TEXTURE2D_DESC desc;
-        ID3D11Texture2D_GetDesc(frame_tex, &desc);
-        if (desc.Width != eng->width || desc.Height != eng->height ||
-            desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM) {
-            eng->staging_valid = false;
+            D3D11_TEXTURE2D_DESC desc;
+            ID3D11Texture2D_GetDesc(frame_tex, &desc);
+            if (desc.Width != eng->width || desc.Height != eng->height ||
+                desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM) {
+                eng->staging_valid = false;
+                ID3D11Texture2D_Release(frame_tex);
+                IDXGIOutputDuplication_ReleaseFrame(eng->dupl);
+                static uint64_t last_mode_us = 0;
+                uint64_t now = qr_win_now_us();
+                if (now - last_mode_us >= 2000000ULL) {
+                    last_mode_us = now;
+                    fprintf(stderr, "[server] Display mode mismatch: got %ux%u fmt=%u (expected %ux%u)\n",
+                            desc.Width, desc.Height, (unsigned)desc.Format, eng->width, eng->height);
+                }
+                return QR_CAP_ERROR;
+            }
+            // Fast VRAM-to-VRAM DMA copy (~10 us on RTX 3080), Flush immediately so high-priority
+            // WDDM GPU queue preempts heavy 3D games instead of sitting batched!
+            ID3D11DeviceContext_CopyResource(eng->d3d_ctx, (ID3D11Resource *)eng->staging_tex, (ID3D11Resource *)frame_tex);
+            ID3D11DeviceContext_Flush(eng->d3d_ctx);
+            eng->staging_valid = true;
             ID3D11Texture2D_Release(frame_tex);
             IDXGIOutputDuplication_ReleaseFrame(eng->dupl);
-            return QR_CAP_ERROR;
         }
-        // Fast VRAM-to-VRAM DMA copy (~10 us on RTX 3080), Flush immediately so high-priority
-        // WDDM GPU queue preempts heavy 3D games instead of sitting batched!
-        ID3D11DeviceContext_CopyResource(eng->d3d_ctx, (ID3D11Resource *)eng->staging_tex, (ID3D11Resource *)frame_tex);
-        ID3D11DeviceContext_Flush(eng->d3d_ctx);
-        eng->staging_valid = true;
-        ID3D11Texture2D_Release(frame_tex);
-        IDXGIOutputDuplication_ReleaseFrame(eng->dupl);
     }
 
     uint64_t t1 = qpc_now_us(eng->qpc_freq);
@@ -914,20 +961,27 @@ void qr_win_boost_input_thread(void) {
 }
 
 void qr_win_wake_display(void) {
-    // Wake monitor out of Windows Display Sleep (VIDEOIDLE) and nudge DWM to emit a fresh frame
+    // Wake monitor out of Windows Display Sleep (VIDEOIDLE / Lock-screen DPMS) and nudge DWM to emit a fresh frame
     SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
     qr_win_switch_input_desktop();
-    INPUT ins[2];
-    memset(ins, 0, sizeof(ins));
-    ins[0].type       = INPUT_MOUSE;
-    ins[0].mi.dx      = 1;
-    ins[0].mi.dy      = 0;
-    ins[0].mi.dwFlags = MOUSEEVENTF_MOVE;
-    ins[1].type       = INPUT_MOUSE;
-    ins[1].mi.dx      = -1;
-    ins[1].mi.dy      = 0;
-    ins[1].mi.dwFlags = MOUSEEVENTF_MOVE;
-    SendInput(2, ins, sizeof(INPUT));
+
+    // Non-blocking monitor power-on broadcast (returns immediately without waiting on hung windows)
+    SendNotifyMessageA(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, (LPARAM)-1);
+
+    // Send a single non-zero 1px mouse nudge alternating +/-1 across calls.
+    // (A single batched +1/-1 SendInput(2) has net delta 0 and is ignored by Win11 VIDEOIDLE!)
+    static volatile LONG wake_toggle = 0;
+    LONG step = (InterlockedIncrement(&wake_toggle) & 1) ? 1 : -1;
+    INPUT in;
+    memset(&in, 0, sizeof(in));
+    in.type       = INPUT_MOUSE;
+    in.mi.dx      = step;
+    in.mi.dy      = 0;
+    in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_MOVE_NOCOALESCE;
+    SendInput(1, &in, sizeof(INPUT));
+
+    // Gently invalidate desktop (no erase) so a completely static Lock/Desktop screen composes a DXGI frame
+    InvalidateRect(NULL, NULL, FALSE);
 }
 
 void qr_win_set_display_awake(bool awake) {
