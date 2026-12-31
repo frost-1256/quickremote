@@ -35,6 +35,7 @@ const CliConfig = struct {
     audio: bool = true,
     audio_pcm: bool = false,
     busy_poll: bool = false,
+    gpu_boost: bool = false,
     ultra_low_latency: bool = false,
     shadow_boost: u8 = 0,
     overlay: bool = false,
@@ -81,6 +82,8 @@ fn parseArgs(args: []const [:0]const u8) CliConfig {
             cfg.audio_pcm = true;
         } else if (std.mem.eql(u8, a, "--busy-poll")) {
             cfg.busy_poll = true;
+        } else if (std.mem.eql(u8, a, "--gpu-boost")) {
+            cfg.gpu_boost = true;
         } else if (std.mem.eql(u8, a, "--ull") or std.mem.eql(u8, a, "--ultra-low-latency")) {
             cfg.ultra_low_latency = true;
             cfg.initial_chroma_444 = false;
@@ -156,6 +159,7 @@ fn printUsage() void {
         \\  --no-audio            Disable PipeWire audio streaming
         \\  --audio-pcm           Request 0-ns uncompressed 48kHz PCM16 audio (LAN)
         \\  --busy-poll           Enable Linux SO_BUSY_POLL (50 us) on UDP socket
+        \\  --gpu-boost           Raise Media/Decode GPU min clock while streaming (auto-restores on exit)
         \\  --ull                 Ultra-Low-Latency mode (4:2:0, 9Mbps cap, 25% FEC, <0.8ms pace, direct decode)
         \\  --shadow-boost [1|2]  Hardware VeBox Shadow Boost / High-Contrast for dark games (toggle: Ctrl+Alt+B)
         \\  --overlay             Show performance HUD on startup (toggle: Ctrl+Alt+O)
@@ -836,6 +840,9 @@ pub fn main(init: std.process.Init) !void {
             }
         }
     };
+
+    if (cfg.gpu_boost) _ = c.qr_posix_gpu_boost_enable();
+    defer if (cfg.gpu_boost) c.qr_posix_gpu_boost_restore();
 
     const eff_vpp = cfg.use_vpp and !cfg.ultra_low_latency;
     const dec = c.qr_dec_create(eff_vpp, cfg.vpp_w, cfg.vpp_h) orelse return error.DecoderInitFailed;

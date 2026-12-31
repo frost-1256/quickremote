@@ -90,6 +90,8 @@ uint64_t qr_posix_now_us(void);
 bool     qr_posix_lock_memory(void);
 void     qr_posix_tune_realtime(void);
 void     qr_posix_udp_set_busy_poll(int fd, int us);
+bool     qr_posix_gpu_boost_enable(void);
+void     qr_posix_gpu_boost_restore(void);
 
 #ifdef __cplusplus
 }

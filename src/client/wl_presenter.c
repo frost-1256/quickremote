@@ -9,6 +9,7 @@
 #include <time.h>
 #include <math.h>
 #include <sched.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
@@ -1598,4 +1599,138 @@ void qr_posix_udp_set_busy_poll(int fd, int us) {
 #else
     (void)us;
 #endif
+}
+
+// ---------------------------------------------------------------------------
+// Optional Media/Decode GPU Clock Boost (--gpu-boost) with Async-Signal-Safe Restore
+// ---------------------------------------------------------------------------
+
+static char   g_boost_path[256];
+static char   g_boost_orig[32];
+static size_t g_boost_orig_len = 0;
+static volatile sig_atomic_t g_boost_active = 0;
+
+static bool read_sysfs_token(const char *path, char *out, size_t cap) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    ssize_t n = read(fd, out, cap - 1);
+    close(fd);
+    if (n <= 0) return false;
+    out[n] = '\0';
+    while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\r' || out[n - 1] == ' ' || out[n - 1] == '\t')) {
+        out[--n] = '\0';
+    }
+    return n > 0;
+}
+
+static int write_sysfs_token(const char *path, const char *val, size_t len) {
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return -errno;
+    ssize_t w = write(fd, val, len);
+    int err = (w < 0) ? errno : 0;
+    close(fd);
+    return (w == (ssize_t)len) ? 0 : -(err ? err : EIO);
+}
+
+void qr_posix_gpu_boost_restore(void) {
+    if (!g_boost_active || g_boost_path[0] == '\0' || g_boost_orig_len == 0) return;
+    g_boost_active = 0;
+    int fd = open(g_boost_path, O_WRONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        (void)write(fd, g_boost_orig, g_boost_orig_len);
+        close(fd);
+    }
+}
+
+static void gpu_boost_signal_handler(int sig) {
+    qr_posix_gpu_boost_restore();
+    raise(sig);
+}
+
+static bool try_boost_pair(const char *min_path, const char *max_path, const char *fixed_target, int *out_err) {
+    char orig[32];
+    if (!read_sysfs_token(min_path, orig, sizeof(orig))) return false;
+    char target[32];
+    if (fixed_target) {
+        snprintf(target, sizeof(target), "%s", fixed_target);
+    } else {
+        if (!read_sysfs_token(max_path, target, sizeof(target))) return false;
+    }
+    if (strcmp(orig, target) == 0) {
+        fprintf(stderr, "[gpu-boost] Already at target (%s = %s)\n", min_path, target);
+        return true;
+    }
+    int rc = write_sysfs_token(min_path, target, strlen(target));
+    if (rc != 0) {
+        if (out_err) *out_err = -rc;
+        return false;
+    }
+    snprintf(g_boost_path, sizeof(g_boost_path), "%s", min_path);
+    snprintf(g_boost_orig, sizeof(g_boost_orig), "%s", orig);
+    g_boost_orig_len = strlen(g_boost_orig);
+    g_boost_active = 1;
+
+    atexit(qr_posix_gpu_boost_restore);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = gpu_boost_signal_handler;
+    sa.sa_flags   = SA_RESETHAND;
+    sigaction(SIGINT,  &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+
+    fprintf(stderr, "[gpu-boost] Boosted %s: %s -> %s (auto-restores on exit)\n", min_path, orig, target);
+    return true;
+}
+
+bool qr_posix_gpu_boost_enable(void) {
+    int last_err = 0;
+    char p_min[256], p_max[256];
+    char blocked_path[256] = {0};
+
+    for (int card = 0; card < 4; card++) {
+        // 1. Intel xe Media GT (gt1 = dedicated VDBox/VeBox engine on Lunar Lake / Meteor Lake / Battlemage)
+        snprintf(p_min, sizeof(p_min), "/sys/class/drm/card%d/device/tile0/gt1/freq0/min_freq", card);
+        snprintf(p_max, sizeof(p_max), "/sys/class/drm/card%d/device/tile0/gt1/freq0/rp0_freq", card);
+        if (access(p_min, F_OK) == 0) {
+            if (try_boost_pair(p_min, p_max, NULL, &last_err)) return true;
+            if (blocked_path[0] == '\0') snprintf(blocked_path, sizeof(blocked_path), "%s", p_min);
+        }
+
+        // 2. Intel xe Render/Primary GT fallback (gt0) if no separate Media GT exists
+        snprintf(p_min, sizeof(p_min), "/sys/class/drm/card%d/device/tile0/gt0/freq0/min_freq", card);
+        snprintf(p_max, sizeof(p_max), "/sys/class/drm/card%d/device/tile0/gt0/freq0/rp0_freq", card);
+        if (access(p_min, F_OK) == 0 && blocked_path[0] == '\0') {
+            if (try_boost_pair(p_min, p_max, NULL, &last_err)) return true;
+            if (blocked_path[0] == '\0') snprintf(blocked_path, sizeof(blocked_path), "%s", p_min);
+        }
+
+        // 3. Legacy Intel i915 (Media gt1 or primary gt_min_freq_mhz)
+        snprintf(p_min, sizeof(p_min), "/sys/class/drm/card%d/gt/gt1/rps_min_freq_mhz", card);
+        snprintf(p_max, sizeof(p_max), "/sys/class/drm/card%d/gt/gt1/rps_RP0_freq_mhz", card);
+        if (access(p_min, F_OK) == 0) {
+            if (try_boost_pair(p_min, p_max, NULL, &last_err)) return true;
+            if (blocked_path[0] == '\0') snprintf(blocked_path, sizeof(blocked_path), "%s", p_min);
+        }
+        snprintf(p_min, sizeof(p_min), "/sys/class/drm/card%d/gt_min_freq_mhz", card);
+        snprintf(p_max, sizeof(p_max), "/sys/class/drm/card%d/gt_RP0_freq_mhz", card);
+        if (access(p_min, F_OK) == 0) {
+            if (try_boost_pair(p_min, p_max, NULL, &last_err)) return true;
+            if (blocked_path[0] == '\0') snprintf(blocked_path, sizeof(blocked_path), "%s", p_min);
+        }
+
+        // 4. AMD amdgpu DPM performance level
+        snprintf(p_min, sizeof(p_min), "/sys/class/drm/card%d/device/power_dpm_force_performance_level", card);
+        if (access(p_min, F_OK) == 0) {
+            if (try_boost_pair(p_min, NULL, "high", &last_err)) return true;
+            if (blocked_path[0] == '\0') snprintf(blocked_path, sizeof(blocked_path), "%s", p_min);
+        }
+    }
+
+    if (blocked_path[0] != '\0' && (last_err == EACCES || last_err == EPERM)) {
+        fprintf(stderr, "[gpu-boost] Permission denied writing %s (run a udev rule or: sudo chmod g+w %s && sudo chgrp wheel %s)\n",
+                blocked_path, blocked_path, blocked_path);
+    } else {
+        fprintf(stderr, "[gpu-boost] No supported GPU frequency sysfs node found\n");
+    }
+    return false;
 }
