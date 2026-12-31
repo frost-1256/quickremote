@@ -766,7 +766,21 @@ static bool ensure_vpp_context(QrVaHevcDecoder *dec) {
     uint32_t out_h = (dec->use_vpp && dec->vpp_h > 0) ? dec->vpp_h : dec->disp_h;
     if (out_w == 0 || out_h == 0) return false;
 
-    VAStatus st = vaCreateConfig(dec->va_dpy, VAProfileNone, VAEntrypointVideoProc, NULL, 0, &dec->vpp_cfg);
+    VAConfigAttrib vpp_attrs[1];
+    int vpp_num_attrs = 0;
+    VAConfigAttrib prio_attr = { .type = VAConfigAttribContextPriority, .value = VA_ATTRIB_NOT_SUPPORTED };
+    if (vaGetConfigAttributes(dec->va_dpy, VAProfileNone, VAEntrypointVideoProc, &prio_attr, 1) == VA_STATUS_SUCCESS &&
+        prio_attr.value != VA_ATTRIB_NOT_SUPPORTED) {
+        VAConfigAttribValContextPriority pval = { .value = prio_attr.value };
+        if (pval.bits.priority > 0) {
+            vpp_attrs[vpp_num_attrs++] = prio_attr; // Request max VeBox GPU priority
+        }
+    }
+    VAStatus st = vaCreateConfig(dec->va_dpy, VAProfileNone, VAEntrypointVideoProc,
+                                 vpp_num_attrs > 0 ? vpp_attrs : NULL, vpp_num_attrs, &dec->vpp_cfg);
+    if (st != VA_STATUS_SUCCESS && vpp_num_attrs > 0) {
+        st = vaCreateConfig(dec->va_dpy, VAProfileNone, VAEntrypointVideoProc, NULL, 0, &dec->vpp_cfg);
+    }
     if (st != VA_STATUS_SUCCESS) return false;
 
     VASurfaceAttrib v_attr;
@@ -850,8 +864,21 @@ static bool configure_from_sps(QrVaHevcDecoder *dec, const HevcSps *sps) {
         }
     }
 
-    VAConfigAttrib cfg_attr = { .type = VAConfigAttribRTFormat, .value = rt_fmt };
-    VAStatus st = vaCreateConfig(dec->va_dpy, profile, VAEntrypointVLD, &cfg_attr, 1, &dec->dec_cfg);
+    VAConfigAttrib cfg_attrs[2];
+    int num_cfg_attrs = 0;
+    cfg_attrs[num_cfg_attrs++] = (VAConfigAttrib){ .type = VAConfigAttribRTFormat, .value = rt_fmt };
+    VAConfigAttrib dec_prio = { .type = VAConfigAttribContextPriority, .value = VA_ATTRIB_NOT_SUPPORTED };
+    if (vaGetConfigAttributes(dec->va_dpy, profile, VAEntrypointVLD, &dec_prio, 1) == VA_STATUS_SUCCESS &&
+        dec_prio.value != VA_ATTRIB_NOT_SUPPORTED) {
+        VAConfigAttribValContextPriority pval = { .value = dec_prio.value };
+        if (pval.bits.priority > 0) {
+            cfg_attrs[num_cfg_attrs++] = dec_prio; // Request max VDBox GPU priority under >90% load
+        }
+    }
+    VAStatus st = vaCreateConfig(dec->va_dpy, profile, VAEntrypointVLD, cfg_attrs, num_cfg_attrs, &dec->dec_cfg);
+    if (st != VA_STATUS_SUCCESS && num_cfg_attrs > 1) {
+        st = vaCreateConfig(dec->va_dpy, profile, VAEntrypointVLD, cfg_attrs, 1, &dec->dec_cfg);
+    }
     if (st != VA_STATUS_SUCCESS) {
         fprintf(stderr, "[vaapi] vaCreateConfig(profile=%d) failed: %s\n", (int)profile, vaErrorStr(st));
         return false;

@@ -1168,9 +1168,19 @@ pub fn main(init: std.process.Init) !void {
                             }
                         }
                     }
-                    if (latest_df != null or in_flight.count >= 2) break;
+                    if (latest_df != null or in_flight.count >= 3) break;
                 }
-                if (latest_df != null or in_flight.count >= 2 or live.batch_count < c.QR_RX_BATCH) break;
+                if (latest_df != null or in_flight.count >= 3 or live.batch_count < c.QR_RX_BATCH) break;
+            }
+            // Fast-path reap: if GPU already completed a queued frame during UDP drain, present newest immediately!
+            if (latest_df == null and in_flight.count > 0) {
+                const t_reap = c.qr_posix_now_us();
+                while (in_flight.popSignaled()) |item| {
+                    const gpu_wait = t_reap -| item.submit_us;
+                    total_dec_us += gpu_wait;
+                    total_sync_us += gpu_wait;
+                    latest_df = item.frame;
+                }
             }
             if (latest_df) |df_in| {
                 var df = df_in;

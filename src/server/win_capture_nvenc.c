@@ -22,6 +22,7 @@
 
 // Define COM IIDs explicitly for clean MinGW cross-compilation without extra uuid libs
 static const GUID QR_IID_IDXGIDevice  = { 0x54ec77fa, 0x1377, 0x44e6, { 0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c } };
+static const GUID QR_IID_IDXGIDevice1 = { 0x77db970f, 0x6276, 0x48ba, { 0xba, 0x28, 0x07, 0x01, 0x43, 0xb4, 0x39, 0x2c } };
 static const GUID QR_IID_IDXGIOutput1 = { 0x00cddea8, 0x939b, 0x4b83, { 0xa3, 0x40, 0xa6, 0x85, 0x22, 0x66, 0x66, 0xcc } };
 static const GUID QR_IID_ID3D11Texture2D = { 0x6f15aaf2, 0xd208, 0x4e89, { 0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c } };
 
@@ -104,12 +105,80 @@ bool qr_win_switch_input_desktop(void) {
     return ok != FALSE;
 }
 
+static void harden_process_under_extreme_load(void) {
+    static volatile LONG s_inited = 0;
+    if (InterlockedCompareExchange(&s_inited, 1, 0) != 0) return;
+
+    HANDLE proc = GetCurrentProcess();
+    SetPriorityClass(proc, HIGH_PRIORITY_CLASS);
+    SetProcessPriorityBoost(proc, FALSE);
+
+    // 1. Disable Windows 11 EcoQoS & background timer-resolution throttling so a LocalSystem
+    //    service process NEVER gets parked on low-power scheduling or 15.6ms timer ticks!
+    typedef BOOL (WINAPI *PFN_SetProcessInformation)(HANDLE, INT, LPVOID, DWORD);
+    HMODULE k32 = GetModuleHandleA("kernel32.dll");
+    bool qos_ok = false;
+    bool mem_prio_ok = false;
+    if (k32) {
+        PFN_SetProcessInformation pSetProcInfo =
+            (PFN_SetProcessInformation)(void *)GetProcAddress(k32, "SetProcessInformation");
+        if (pSetProcInfo) {
+            struct {
+                ULONG Version;
+                ULONG ControlMask;
+                ULONG StateMask;
+            } throttle;
+            throttle.Version = 1; // PROCESS_POWER_THROTTLING_CURRENT_VERSION
+            // ControlMask: EXECUTION_SPEED (0x1) | IGNORE_TIMER_RESOLUTION (0x4); StateMask=0 -> OPT OUT!
+            throttle.ControlMask = 0x1u | 0x4u;
+            throttle.StateMask   = 0u;
+            qos_ok = pSetProcInfo(proc, 4 /* ProcessPowerThrottling */, &throttle, sizeof(throttle)) != FALSE;
+            if (!qos_ok) {
+                throttle.ControlMask = 0x1u;
+                qos_ok = pSetProcInfo(proc, 4, &throttle, sizeof(throttle)) != FALSE;
+            }
+
+            // Pin memory priority at NORMAL (5) so Windows never demotes our pages during 95%+ RAM load
+            struct { ULONG MemoryPriority; } mp;
+            mp.MemoryPriority = 5; // MEMORY_PRIORITY_NORMAL
+            mem_prio_ok = pSetProcInfo(proc, 0 /* ProcessMemoryPriority */, &mp, sizeof(mp)) != FALSE;
+        }
+    }
+
+    // 2. Lock hard minimum working set (32 MB min / 192 MB max) so 95-99% RAM pressure NEVER
+    //    pages out QuickRemote's code, FEC tables, crypto state, or USO buffers!
+    bool ws_ok = SetProcessWorkingSetSizeEx(
+        proc,
+        (SIZE_T)32 * 1024 * 1024,
+        (SIZE_T)192 * 1024 * 1024,
+        QUOTA_LIMITS_HARDWS_MIN_ENABLE
+    ) != FALSE;
+
+    // 3. Request 1ms system timer tick granularity for deterministic wakeups under 100% CPU load
+    bool timer_ok = false;
+    HMODULE winmm = LoadLibraryA("winmm.dll");
+    if (winmm) {
+        typedef UINT (WINAPI *PFN_timeBeginPeriod)(UINT);
+        PFN_timeBeginPeriod pBegin = (PFN_timeBeginPeriod)(void *)GetProcAddress(winmm, "timeBeginPeriod");
+        if (pBegin && pBegin(1) == 0) timer_ok = true;
+    }
+
+    fprintf(stderr, "[server] Extreme-load hardening: qos_optout=%d mem_prio=%d hard_ws_32M=%d timer_1ms=%d\n",
+            (int)qos_ok, (int)mem_prio_ok, (int)ws_ok, (int)timer_ok);
+}
+
 void qr_win_set_low_latency_priority(void) {
-    SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+    harden_process_under_extreme_load();
     DWORD task_idx = 0;
-    if (!AvSetMmThreadCharacteristicsA("Games", &task_idx)) {
+    // "Pro Audio" + AVRT_PRIORITY_HIGH puts capture/encode/TX at Windows MMCSS priority ~24-25
+    // (strictly above normal 3D games, compilers, browsers, and AI workloads at 100% CPU!).
+    HANDLE av = AvSetMmThreadCharacteristicsA("Pro Audio", &task_idx);
+    if (av) {
+        AvSetMmThreadPriority(av, AVRT_PRIORITY_HIGH);
+    } else if (!AvSetMmThreadCharacteristicsA("Games", &task_idx)) {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     }
+    SetThreadPriorityBoost(GetCurrentThread(), FALSE);
 }
 
 static void boost_wddm_gpu_priority(ID3D11Device *d3d_dev) {
@@ -131,14 +200,21 @@ static void boost_wddm_gpu_priority(ID3D11Device *d3d_dev) {
         }
     }
 
-    // 2. Raise D3D11/DXGI device GPU thread priority to max (+7)
+    // 2. Raise D3D11/DXGI device GPU thread priority to max (+7) and cap frame latency to 1
     bool dxgi_ok = false;
+    bool lat1_ok = false;
     IDXGIDevice *dxgi_dev = NULL;
     if (d3d_dev && SUCCEEDED(ID3D11Device_QueryInterface(d3d_dev, &QR_IID_IDXGIDevice, (void **)&dxgi_dev)) && dxgi_dev) {
         dxgi_ok = SUCCEEDED(IDXGIDevice_SetGPUThreadPriority(dxgi_dev, 7));
         IDXGIDevice_Release(dxgi_dev);
     }
-    fprintf(stderr, "[server] WDDM GPU priority boost: process_rt=%d dxgi_prio7=%d\n", (int)rt_ok, (int)dxgi_ok);
+    IDXGIDevice1 *dxgi_dev1 = NULL;
+    if (d3d_dev && SUCCEEDED(ID3D11Device_QueryInterface(d3d_dev, &QR_IID_IDXGIDevice1, (void **)&dxgi_dev1)) && dxgi_dev1) {
+        lat1_ok = SUCCEEDED(IDXGIDevice1_SetMaximumFrameLatency(dxgi_dev1, 1));
+        IDXGIDevice1_Release(dxgi_dev1);
+    }
+    fprintf(stderr, "[server] WDDM GPU priority boost: process_rt=%d dxgi_prio7=%d max_lat1=%d\n",
+            (int)rt_ok, (int)dxgi_ok, (int)lat1_ok);
 }
 
 static bool init_d3d11_and_duplication(QrServerEngine *eng) {
@@ -363,9 +439,10 @@ static bool init_nvenc(QrServerEngine *eng, const QrEncoderConfig *cfg) {
     eng->enc_cfg.rcParams.minQP.qpIntra   = 18;
     eng->enc_cfg.rcParams.enableLookahead = 0;
     eng->enc_cfg.rcParams.multiPass = NV_ENC_MULTI_PASS_DISABLED;
-    // Enable hardware Spatial AQ (allocates extra bits to dark/flat shadow regions at ~0ms NVENC cost!)
-    eng->enc_cfg.rcParams.enableAQ        = 1;
-    eng->enc_cfg.rcParams.aqStrength      = 8;
+    // Keep Spatial/Temporal AQ OFF so NVENC runs 100% on dedicated fixed-function NVENC silicon
+    // with ZERO CUDA/3D SM shader pre-pass (prevents 10-40ms encode spikes at >90% 3D GPU load!).
+    eng->enc_cfg.rcParams.enableAQ         = 0;
+    eng->enc_cfg.rcParams.enableTemporalAQ = 0;
     eng->enc_cfg.rcParams.zeroReorderDelay = 1;
 
     NV_ENC_CONFIG_HEVC *hevc = &eng->enc_cfg.encodeCodecConfig.hevcConfig;
@@ -957,7 +1034,13 @@ QrCaptureStatus qr_engine_encode_current_staging(QrServerEngine *eng, bool force
 }
 
 void qr_win_boost_input_thread(void) {
+    DWORD task_idx = 0;
+    HANDLE av = AvSetMmThreadCharacteristicsA("Pro Audio", &task_idx);
+    if (av) {
+        AvSetMmThreadPriority(av, AVRT_PRIORITY_CRITICAL);
+    }
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    SetThreadPriorityBoost(GetCurrentThread(), FALSE);
 }
 
 void qr_win_wake_display(void) {

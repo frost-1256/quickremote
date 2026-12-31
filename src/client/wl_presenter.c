@@ -8,8 +8,10 @@
 #include <poll.h>
 #include <time.h>
 #include <math.h>
+#include <sched.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -1566,13 +1568,27 @@ uint64_t qr_posix_now_us(void) {
 }
 
 bool qr_posix_lock_memory(void) {
-    // Pin hot FEC/crypto/audio/input pages in RAM (0W battery cost, prevents page-fault latency spikes)
-    return mlockall(MCL_CURRENT | MCL_FUTURE) == 0;
+    // Pin hot FEC/crypto/audio/input pages in RAM so >90% RAM pressure never causes page-fault stutters.
+    // Fallback to MCL_CURRENT if RLIMIT_MEMLOCK rejects MCL_FUTURE.
+    if (mlockall(MCL_CURRENT | MCL_FUTURE) == 0) return true;
+    return mlockall(MCL_CURRENT) == 0;
 }
 
 void qr_posix_tune_realtime(void) {
-    // Slash Linux default 50,000 ns timer slack down to 1 ns (0% extra idle CPU!)
+    // 1. Slash Linux default 50,000 ns timer slack down to 1 ns (0% extra idle CPU!)
     (void)prctl(PR_SET_TIMERSLACK, 1UL, 0UL, 0UL, 0UL);
+    // 2. Try lightweight SCHED_RR (succeeds if RLIMIT_RTPRIO / rtkit grants RT)
+    struct sched_param sp;
+    memset(&sp, 0, sizeof(sp));
+    sp.sched_priority = 5;
+    if (sched_setscheduler(0, SCHED_RR, &sp) != 0) {
+        // 3. Otherwise boost CFS/BORE nice priority so input/audio/decode preempt >90% CPU jobs
+        if (setpriority(PRIO_PROCESS, 0, -15) != 0) {
+            if (setpriority(PRIO_PROCESS, 0, -10) != 0) {
+                (void)setpriority(PRIO_PROCESS, 0, -5);
+            }
+        }
+    }
 }
 
 void qr_posix_udp_set_busy_poll(int fd, int us) {

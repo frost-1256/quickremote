@@ -181,9 +181,13 @@ void qr_win_audio_suspend(QrWinAudio *a) {
 
 void qr_win_audio_boost_thread(void) {
     DWORD task_idx = 0;
-    if (!AvSetMmThreadCharacteristicsA("Pro Audio", &task_idx)) {
+    HANDLE av = AvSetMmThreadCharacteristicsA("Pro Audio", &task_idx);
+    if (av) {
+        AvSetMmThreadPriority(av, AVRT_PRIORITY_HIGH);
+    } else {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     }
+    SetThreadPriorityBoost(GetCurrentThread(), FALSE);
 }
 
 QrWinAudio *qr_win_audio_create(void) {

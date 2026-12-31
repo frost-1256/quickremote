@@ -221,10 +221,28 @@ const SharedSession = struct {
     rvz_peer: c.QrPeerAddr = .{ .ipv4_be = 0, .port_be = 0 },
     rvz_room_hash: [24]u8 = @splat(0),
 
-    // Protected by spinlock only when handshake/roaming updates peer/cipher
+    // Lock-free atomic peer address (eliminates cross-priority spinlock contention on every video/audio frame!)
+    peer_packed: std.atomic.Value(u64) = .init(0),
+
+    // Protected by spinlock only when handshake updates full tx_cipher
     lock: std.atomic.Value(bool) = .init(false),
-    peer: c.QrPeerAddr = .{ .ipv4_be = 0, .port_be = 0 },
     tx_cipher: proto.crypto.SessionCipher = undefined,
+
+    inline fn packPeer(p: c.QrPeerAddr) u64 {
+        return (@as(u64, p.ipv4_be)) | (@as(u64, p.port_be) << 32);
+    }
+    inline fn unpackPeer(v: u64) c.QrPeerAddr {
+        return .{
+            .ipv4_be = @truncate(v),
+            .port_be = @truncate(v >> 32),
+        };
+    }
+    inline fn loadPeer(self: *const SharedSession) c.QrPeerAddr {
+        return unpackPeer(self.peer_packed.load(.acquire));
+    }
+    inline fn storePeer(self: *SharedSession, p: c.QrPeerAddr) void {
+        self.peer_packed.store(packPeer(p), .release);
+    }
 
     fn acquire(self: *SharedSession) void {
         while (self.lock.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
@@ -398,12 +416,12 @@ fn rxInputThread(sh: *SharedSession) void {
                 bc.fec_permille = sh.cfg.fec_permille;
 
                 sh.acquire();
-                sh.peer = from;
                 sh.low_latency.store(false, .release);
                 sh.audio_red.store(false, .release);
                 sh.audio_pcm.store(false, .release);
                 sh.tx_cipher = res.cipher;
                 sh.release();
+                sh.storePeer(from);
                 _ = sh.session_gen.fetchAdd(1, .release);
                 sh.desired_bitrate_bps.store(sh.cfg.bitrate_bps, .release);
                 sh.desired_fec_permille.store(sh.cfg.fec_permille, .release);
@@ -438,12 +456,10 @@ fn rxInputThread(sh: *SharedSession) void {
             const opened = rx_cipher.openPacket(pkt, &plain_buf) catch continue;
             sh.last_rx_us.store(c.qr_win_now_us(), .release);
 
-            // 0-RTT Connection Migration
+            // 0-RTT Connection Migration (lock-free atomic update!)
             if (from.ipv4_be != cur_peer.ipv4_be or from.port_be != cur_peer.port_be) {
                 cur_peer = from;
-                sh.acquire();
-                sh.peer = from;
-                sh.release();
+                sh.storePeer(from);
             }
 
             switch (opened.header.packetType()) {
@@ -720,16 +736,14 @@ fn audioTxThread(sh: *SharedSession) void {
             sh.acquire();
             audio_cipher = sh.tx_cipher;
             audio_cipher.tx_epoch = 2; // Disjoint nonce space (video=0, cursor/usb=1, audio=2)
-            audio_peer = sh.peer;
             sh.release();
+            audio_peer = sh.loadPeer();
             local_gen = gen;
             audio_seq = 1;
             if (capturing) c.qr_win_audio_suspend(audio);
             force_reset = true;
         } else {
-            sh.acquire();
-            audio_peer = sh.peer;
-            sh.release();
+            audio_peer = sh.loadPeer();
         }
 
         capturing = true;
@@ -968,19 +982,17 @@ pub fn main(init: std.process.Init) !void {
             last_wake_us = now_loop;
         }
 
-        // Refresh local cipher/peer only when handshake or roaming occurred
+        // Refresh local cipher only on handshake; peer refresh is 1-ns lock-free atomic!
         const gen = shared.session_gen.load(.acquire);
         if (gen != local_gen) {
             shared.acquire();
             local_cipher = shared.tx_cipher;
-            local_peer = shared.peer;
             shared.release();
+            local_peer = shared.loadPeer();
             local_gen = gen;
             frame_id = 0;
         } else {
-            shared.acquire();
-            local_peer = shared.peer;
-            shared.release();
+            local_peer = shared.loadPeer();
         }
 
         // Apply dynamic 4:4:4 <-> 4:2:0 chroma switch requested by client hotkey (Ctrl+Alt+M)
@@ -1078,7 +1090,8 @@ pub fn main(init: std.process.Init) !void {
             cap_err_streak = 0;
             idr_wait_start_us = 0;
             idr_reacquired = false;
-            refine_remaining = if (shared.low_latency.load(.acquire)) 0 else 2;
+            // Skip static VFR refinement frames when GPU encode is already contended (>4ms)
+            refine_remaining = if (shared.low_latency.load(.acquire) or frame.encode_us >= 4_000) 0 else 2;
         }
         if (cap_st == c.QR_CAP_ERROR) {
             cap_err_streak += 1;
@@ -1179,7 +1192,17 @@ pub fn main(init: std.process.Init) !void {
             0);
         const burst = @min(@as(usize, 16), proto.congestion.burstSizeForMode(total_est_pkts, applied_bitrate, frame.is_idr, is_ull));
         const num_bursts = (total_est_pkts + burst - 1) / burst;
-        const pace_gap_us = proto.congestion.pacingGapUsForMode(applied_bitrate, burst * video_wire_len, if (num_bursts > 1) num_bursts - 1 else 0, frame.is_idr, is_ull);
+        const base_pace_gap_us = proto.congestion.pacingGapUsForMode(applied_bitrate, burst * video_wire_len, if (num_bursts > 1) num_bursts - 1 else 0, frame.is_idr, is_ull);
+        // Under >90% CPU/GPU load, avoid compounding a slow encode (>4.5ms) with extra timer-sleep jitter
+        const pace_span_budget_us: u64 = if (frame.is_idr)
+            (if (is_ull) @as(u64, 3_500) else @as(u64, 6_000))
+        else if (frame.encode_us >= 4_500)
+            400
+        else if (is_ull)
+            800
+        else
+            2_200;
+        const pace_gap_us: u32 = if (!frame.is_idr and frame.encode_us >= 6_000) 0 else base_pace_gap_us;
         var uso_count: usize = 0;
         var global_shard_idx: usize = 0;
         const pace_t0 = c.qr_win_now_us();
@@ -1261,7 +1284,13 @@ pub fn main(init: std.process.Init) !void {
                 if (uso_count == burst or is_last) {
                     _ = c.qr_udp_send_uso_batch(sock, &uso_buf, @intCast(video_wire_len), @intCast(uso_count), &local_peer);
                     uso_count = 0;
-                    if (!is_last and pace_gap_us > 0) c.qr_win_sleep_us(pace_gap_us);
+                    if (!is_last and pace_gap_us > 0) {
+                        const elapsed_pace = c.qr_win_now_us() -| pace_t0;
+                        if (elapsed_pace < pace_span_budget_us) {
+                            const rem = pace_span_budget_us - elapsed_pace;
+                            c.qr_win_sleep_us(@intCast(@min(@as(u64, pace_gap_us), rem)));
+                        }
+                    }
                 }
             }
             global_shard_idx += data_pkts;
