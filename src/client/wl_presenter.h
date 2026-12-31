@@ -21,7 +21,8 @@ typedef enum {
     QR_WL_EV_QUIT         = 6,
     QR_WL_EV_TOGGLE_FS    = 7,
     QR_WL_EV_TOGGLE_CHROMA = 8,
-    QR_WL_EV_SEND_SAS     = 9
+    QR_WL_EV_SEND_SAS     = 9,
+    QR_WL_EV_TOGGLE_SHADOW = 10
 } QrWlEventType;
 
 typedef struct {

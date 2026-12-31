@@ -38,6 +38,9 @@ void             qr_dec_destroy(QrVaHevcDecoder *dec);
 void             qr_dec_set_async(QrVaHevcDecoder *dec, bool enable);
 // Export DMA-BUF sync_file fence right after vaEndPicture (non-blocking GPU completion for Explicit Sync / ppoll)
 void             qr_dec_set_fence_export(QrVaHevcDecoder *dec, bool enable);
+// Hardware VeBox Shadow Boost / High-Contrast (0=OFF, 1=Dark Detail, 2=Strong Dark Boost; 0% 3D GPU)
+void             qr_dec_set_shadow_boost(QrVaHevcDecoder *dec, uint8_t level);
+uint8_t          qr_dec_get_shadow_boost(const QrVaHevcDecoder *dec);
 int              qr_dec_get_drm_fd(const QrVaHevcDecoder *dec);
 void qr_dec_set_service(QrVaHevcDecoder *dec, void (*service)(void *), void *ctx);
 

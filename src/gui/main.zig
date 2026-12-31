@@ -108,6 +108,7 @@ const JsonConfig = struct {
     audio_pcm: bool = false,
     busy_poll: bool = false,
     use_vpp: bool = false,
+    shadow_boost: bool = false,
     dev_keys: bool = false,
     usb_selector: []const u8 = "",
     profiles: []const JsonProfile = &.{},
@@ -132,6 +133,7 @@ const AppState = struct {
     audio_pcm: bool = false,
     busy_poll: bool = false,
     use_vpp: bool = false,
+    shadow_boost: bool = false,
     dev_keys: bool = false,
     usb_sel: [24]u8 = @splat(0),
     usb_sel_len: usize = 0,
@@ -236,6 +238,7 @@ const AppState = struct {
         s.audio_pcm = jc.audio_pcm;
         s.busy_poll = jc.busy_poll;
         s.use_vpp = jc.use_vpp;
+        s.shadow_boost = jc.shadow_boost;
         s.dev_keys = jc.dev_keys;
         s.setUsbSel(jc.usb_selector);
         if (jc.profiles.len > 0) {
@@ -283,6 +286,7 @@ const AppState = struct {
             .audio_pcm = s.audio_pcm,
             .busy_poll = s.busy_poll,
             .use_vpp = s.use_vpp,
+            .shadow_boost = s.shadow_boost,
             .dev_keys = s.dev_keys,
             .usb_selector = s.usbSelSlice(),
             .profiles = jprofs[0..s.profile_count],
@@ -512,6 +516,7 @@ const AppState = struct {
         if (s.audio and s.audio_pcm) argv_list.append(s.gpa, "--audio-pcm") catch return;
         if (s.busy_poll) argv_list.append(s.gpa, "--busy-poll") catch return;
         if (s.use_vpp) argv_list.append(s.gpa, "--vpp") catch return;
+        if (s.shadow_boost) argv_list.append(s.gpa, "--shadow-boost") catch return;
         if (p.plaintext_vpn) argv_list.append(s.gpa, "--plaintext-vpn") catch return;
         if (s.dev_keys) argv_list.append(s.gpa, "--dev-keys") catch return;
         if (p.use_rendezvous and p.rvz_host_len > 0 and p.room_len > 0) {
@@ -829,6 +834,7 @@ const AppState = struct {
 
             if (ui.toggle(c, "VPN 平文最適化 (--plaintext-vpn)", &p.plaintext_vpn)) s.saveConfig();
             if (ui.toggle(c, "VeBox 高画質スケーリング (--vpp)", &s.use_vpp)) s.saveConfig();
+            if (ui.toggle(c, "暗部ハイコントラスト (--shadow-boost / Ctrl+Alt+B)", &s.shadow_boost)) s.saveConfig();
             if (ui.toggle(c, "無圧縮 PCM 音声 0-ns (--audio-pcm / LAN推奨)", &s.audio_pcm)) s.saveConfig();
             if (ui.toggle(c, "カーネル超低遅延ポーリング (--busy-poll)", &s.busy_poll)) s.saveConfig();
             if (ui.toggle(c, "Rendezvous P2P (NAT越え)", &p.use_rendezvous)) s.saveConfig();

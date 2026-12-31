@@ -36,6 +36,7 @@ const CliConfig = struct {
     audio_pcm: bool = false,
     busy_poll: bool = false,
     ultra_low_latency: bool = false,
+    shadow_boost: u8 = 0,
     overlay: bool = false,
     sync_decode: bool = false,
     async_headless: bool = false,
@@ -84,6 +85,13 @@ fn parseArgs(args: []const [:0]const u8) CliConfig {
             cfg.ultra_low_latency = true;
             cfg.initial_chroma_444 = false;
             cfg.busy_poll = true;
+        } else if (std.mem.eql(u8, a, "--shadow-boost")) {
+            if (i + 1 < args.len and args[i + 1].len == 1 and args[i + 1][0] >= '0' and args[i + 1][0] <= '2') {
+                i += 1;
+                cfg.shadow_boost = args[i][0] - '0';
+            } else {
+                cfg.shadow_boost = 1;
+            }
         } else if (std.mem.eql(u8, a, "--overlay")) {
             cfg.overlay = true;
         } else if (std.mem.eql(u8, a, "--sync-decode")) {
@@ -149,6 +157,7 @@ fn printUsage() void {
         \\  --audio-pcm           Request 0-ns uncompressed 48kHz PCM16 audio (LAN)
         \\  --busy-poll           Enable Linux SO_BUSY_POLL (50 us) on UDP socket
         \\  --ull                 Ultra-Low-Latency mode (4:2:0, 9Mbps cap, 25% FEC, <0.8ms pace, direct decode)
+        \\  --shadow-boost [1|2]  Hardware VeBox Shadow Boost / High-Contrast for dark games (toggle: Ctrl+Alt+B)
         \\  --overlay             Show performance HUD on startup (toggle: Ctrl+Alt+O)
         \\  --plaintext-vpn       Skip inner AEAD inside an encrypted VPN (e.g. Tailscale)
         \\  --keygen <prefix>     Generate X25519 keypair (<prefix>.key / <prefix>.pub)
@@ -165,7 +174,7 @@ fn printUsage() void {
     , .{});
 }
 
-fn runDecodeBench(io: std.Io, allocator: std.mem.Allocator, path: []const u8, use_vpp: bool, vpp_w: u32, vpp_h: u32) !void {
+fn runDecodeBench(io: std.Io, allocator: std.mem.Allocator, path: []const u8, use_vpp: bool, vpp_w: u32, vpp_h: u32, shadow_boost: u8) !void {
     const file = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
     const stat = try file.stat(io);
@@ -175,6 +184,7 @@ fn runDecodeBench(io: std.Io, allocator: std.mem.Allocator, path: []const u8, us
 
     const dec = c.qr_dec_create(use_vpp, vpp_w, vpp_h) orelse return error.DecoderInitFailed;
     defer c.qr_dec_destroy(dec);
+    if (shadow_boost > 0) c.qr_dec_set_shadow_boost(dec, shadow_boost);
 
     var au_starts: std.ArrayList(usize) = .empty;
     defer au_starts.deinit(allocator);
@@ -277,8 +287,11 @@ const InputSender = struct {
     discrete_seq: u32 = 1,
     motion_seq: u32 = 1,
     rel_seq: u32 = 1,
-    prev_rel: ?proto.wire.InputEvent = null,
-    prev_rel_us: u64 = 0,
+    /// 4-deep relative mouse history ring (64 B): recovers up to 3 consecutive Wi-Fi drops
+    /// with ZERO lost camera movement and ZERO double-delta stutter!
+    rel_history: [4]proto.wire.InputEvent = undefined,
+    rel_history_len: usize = 0,
+    last_rel_us: u64 = 0,
     history: [4]proto.wire.InputEvent = undefined,
     history_len: usize = 0,
 
@@ -320,21 +333,31 @@ const InputSender = struct {
             .y = ev.y,
         };
 
-        // Recover a single dropped delta on the next motion packet. Do
-        // not replay old movement after a pause or across button/key edges.
-        const prev = self.prev_rel;
-        self.prev_rel = null;
+        // Relative deltas carry a 4-deep sliding history so up to 3 consecutive Wi-Fi packet
+        // drops recover seamlessly with zero lost camera motion. Reset across pauses or key edges.
+        if (kind != .mouse_rel) {
+            self.rel_history_len = 0;
+        }
         if (is_motion) {
             const now = c.qr_posix_now_us();
-            var pair: [2]proto.wire.InputEvent = undefined;
+            var rel_bundle: [4]proto.wire.InputEvent = undefined;
             var payload: []const u8 = std.mem.asBytes(&ie);
             if (kind == .mouse_rel) {
-                if (prev != null and now -| self.prev_rel_us <= 8_000) {
-                    pair = .{ prev.?, ie };
-                    payload = std.mem.asBytes(&pair);
+                if (now -| self.last_rel_us > 32_000) {
+                    self.rel_history_len = 0;
                 }
-                self.prev_rel = ie;
-                self.prev_rel_us = now;
+                if (self.rel_history_len < 4) {
+                    self.rel_history[self.rel_history_len] = ie;
+                    self.rel_history_len += 1;
+                } else {
+                    self.rel_history[0] = self.rel_history[1];
+                    self.rel_history[1] = self.rel_history[2];
+                    self.rel_history[2] = self.rel_history[3];
+                    self.rel_history[3] = ie;
+                }
+                self.last_rel_us = now;
+                for (0..self.rel_history_len) |i| rel_bundle[i] = self.rel_history[i];
+                payload = std.mem.sliceAsBytes(rel_bundle[0..self.rel_history_len]);
             }
             const wlen = cipher.sealPacket(tx_buf, .input, 0, @truncate(now), payload) catch return;
             _ = c.qr_posix_udp_send(udp_fd, tx_buf.ptr, @intCast(wlen));
@@ -413,6 +436,7 @@ const LiveIo = struct {
     tx_buf: []u8,
     wl: ?*c.QrWlPresenter,
     drm: ?*c.QrDrmPresenter,
+    dec: ?*c.QrVaHevcDecoder = null,
     audio: ?*c.QrPwAudio,
     stopped: bool = false,
     serviced: bool = false,
@@ -442,6 +466,13 @@ const LiveIo = struct {
             if (ev.type == c.QR_WL_EV_SEND_SAS) {
                 sendControl(self.udp_fd, self.cipher, self.tx_buf, .send_sas, 0, 0);
                 std.debug.print("[client] Sent Ctrl+Alt+Del (SAS) to host\n", .{});
+                continue;
+            }
+            if (ev.type == c.QR_WL_EV_TOGGLE_SHADOW) {
+                if (self.dec) |d| {
+                    const next_lv: u8 = (c.qr_dec_get_shadow_boost(d) + 1) % 3;
+                    c.qr_dec_set_shadow_boost(d, next_lv);
+                }
                 continue;
             }
             if (ev.type == c.QR_WL_EV_MOUSE_ABS) {
@@ -475,7 +506,9 @@ const LiveIo = struct {
                 self.input_tx.send(self.udp_fd, self.cipher, self.tx_buf, ev);
             }
         }
-        const mouse_interval_us: u64 = 1_000; // 1 kHz for both FPS relative and desktop absolute mouse!
+        // Smooth 250 Hz cadence (4 ms = 4.17 updates per 60 Hz frame, 0 us on first move after pause):
+        // eliminates Wi-Fi half-duplex TX clump jitter vs 1000 Hz flooding while staying silky smooth!
+        const mouse_interval_us: u64 = 4_000;
         if (now_us - self.last_mouse_tx_us >= mouse_interval_us) {
             if (self.pending_mouse) |pm| {
                 self.input_tx.send(self.udp_fd, self.cipher, self.tx_buf, pm);
@@ -577,7 +610,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (cfg.decode_bench_path) |path| {
-        try runDecodeBench(io, arena, path, cfg.use_vpp, cfg.vpp_w, cfg.vpp_h);
+        try runDecodeBench(io, arena, path, cfg.use_vpp, cfg.vpp_w, cfg.vpp_h, cfg.shadow_boost);
         return;
     }
 
@@ -807,6 +840,7 @@ pub fn main(init: std.process.Init) !void {
     const eff_vpp = cfg.use_vpp and !cfg.ultra_low_latency;
     const dec = c.qr_dec_create(eff_vpp, cfg.vpp_w, cfg.vpp_h) orelse return error.DecoderInitFailed;
     defer c.qr_dec_destroy(dec);
+    if (cfg.shadow_boost > 0) c.qr_dec_set_shadow_boost(dec, cfg.shadow_boost);
     // Only an explicitly requested headless submission benchmark may skip completion.
     const use_async = cfg.headless_frames > 0 and cfg.async_headless and !cfg.sync_decode;
     c.qr_dec_set_async(dec, use_async);
@@ -860,7 +894,7 @@ pub fn main(init: std.process.Init) !void {
     var usb_io_buf: [4096]u8 = undefined;
     var usb_pkt_buf: [proto.usb_stream.UsbStream.MAX_WIRE_PAYLOAD]u8 = undefined;
 
-    var live: LiveIo = .{ .udp_fd = udp_fd, .cipher = &cipher, .tx_buf = &tx_buf, .wl = wl, .drm = drm, .audio = audio };
+    var live: LiveIo = .{ .udp_fd = udp_fd, .cipher = &cipher, .tx_buf = &tx_buf, .wl = wl, .drm = drm, .dec = dec, .audio = audio };
     if (wl != null) c.qr_dec_set_service(dec, LiveIo.duringDecode, &live);
     var sampled_fid: ?u32 = null;
     var owd: proto.congestion.OwdEstimator = .{};
@@ -916,7 +950,7 @@ pub fn main(init: std.process.Init) !void {
         const t_now0 = c.qr_posix_now_us();
         var deadline: u64 = if (live.batch_pos < live.batch_count) 0 else last_fb_us + 50_000;
         if (live.pending_rel_x != 0 or live.pending_rel_y != 0 or live.pending_mouse != null or live.pending_wheel_x != 0 or live.pending_wheel_y != 0) {
-            deadline = @min(deadline, live.last_mouse_tx_us + 1_000); // Up to 1 kHz while moving
+            deadline = @min(deadline, live.last_mouse_tx_us + 4_000); // Smooth 250 Hz while moving (0 us first edge)
         }
         if (wl) |p| {
             const rep_dl = c.qr_wl_next_repeat_us(p, t_now0);
@@ -1214,10 +1248,17 @@ pub fn main(init: std.process.Init) !void {
                     const owd_10: u32 = @intCast(@min(@as(u64, 9999), (@as(u64, @intCast(@max(@as(i32, 0), last_owd_us))) + 50) / 100));
                     const cap_s: []const u8 = if (c.qr_wl_is_rel_locked(p)) "FPS" else if (c.qr_wl_is_captured(p)) "CAP" else "FREE";
                     const aud_s: []const u8 = if (!cfg.audio) "MUTE" else if (daud > 0) "AUD" else "IDLE";
+                    const sb_lv = c.qr_dec_get_shadow_boost(dec);
+                    const mode_s: []const u8 = if (cfg.ultra_low_latency)
+                        (if (sb_lv == 2) "ULL+SB2" else if (sb_lv == 1) "ULL+SB1" else "ULL")
+                    else if (live.current_chroma_444)
+                        (if (sb_lv == 2) "444+SB2" else if (sb_lv == 1) "444+SB1" else "4:4:4")
+                    else
+                        (if (sb_lv == 2) "420+SB2" else if (sb_lv == 1) "420+SB1" else "4:2:0");
                     var hud_txt: [96]u8 = @splat(0);
                     _ = std.fmt.bufPrint(&hud_txt, "{d}FPS | {s} | DEC {d}.{d}MS | OWD {d}.{d}MS | {d}.{d}MBPS | FEC {d} | {s} | {s}", .{
                         fps,
-                        if (cfg.ultra_low_latency) "ULL" else if (live.current_chroma_444) "4:4:4" else "4:2:0",
+                        mode_s,
                         dec_10 / 10,
                         dec_10 % 10,
                         owd_10 / 10,

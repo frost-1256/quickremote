@@ -690,6 +690,11 @@ static void on_kb_key(void *data, struct wl_keyboard *kb, uint32_t serial, uint3
             qr_wl_set_hud_visible(p, !p->hud_visible);
             return;
         }
+        if (key == KEY_B) {
+            release_all_held_keys(p);
+            push_ev(p, (QrWlEvent){ .type = QR_WL_EV_TOGGLE_SHADOW });
+            return;
+        }
         if (key == KEY_F) {
             release_all_held_keys(p);
             p->fullscreen = !p->fullscreen;
@@ -1441,13 +1446,6 @@ int qr_posix_udp_connect(const char *host_ipv4, uint16_t port) {
     int buf_sz = 4 * 1024 * 1024;
     setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz));
     setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof(buf_sz));
-    // Place uplink keyboard/mouse/NACK packets into Wi-Fi WMM AC_VO (Voice) hardware queue!
-    int tos = 0xB8; // DSCP EF (Expedited Forwarding)
-    (void)setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
-#ifdef SO_PRIORITY
-    int prio = 6;
-    (void)setsockopt(fd, SOL_SOCKET, SO_PRIORITY, &prio, sizeof(prio));
-#endif
 
     memset(&g_udp_peer, 0, sizeof(g_udp_peer));
     g_udp_peer.sin_family = AF_INET;

@@ -363,7 +363,9 @@ static bool init_nvenc(QrServerEngine *eng, const QrEncoderConfig *cfg) {
     eng->enc_cfg.rcParams.minQP.qpIntra   = 18;
     eng->enc_cfg.rcParams.enableLookahead = 0;
     eng->enc_cfg.rcParams.multiPass = NV_ENC_MULTI_PASS_DISABLED;
-    eng->enc_cfg.rcParams.enableAQ        = 0;
+    // Enable hardware Spatial AQ (allocates extra bits to dark/flat shadow regions at ~0ms NVENC cost!)
+    eng->enc_cfg.rcParams.enableAQ        = 1;
+    eng->enc_cfg.rcParams.aqStrength      = 8;
     eng->enc_cfg.rcParams.zeroReorderDelay = 1;
 
     NV_ENC_CONFIG_HEVC *hevc = &eng->enc_cfg.encodeCodecConfig.hevcConfig;
@@ -1172,6 +1174,10 @@ QrUdpSocket *qr_udp_bind(uint16_t port) {
         return NULL;
     }
 
+    // Set non-blocking mode so batch drain (timeout_ms == 0) skips select() syscall overhead!
+    u_long nb = 1;
+    ioctlsocket(s, FIONBIO, &nb);
+
     QrUdpSocket *u = (QrUdpSocket *)calloc(1, sizeof(QrUdpSocket));
     u->s = s;
     GUID sendmsg_guid = WSAID_WSASENDMSG;
@@ -1190,14 +1196,16 @@ void qr_udp_close(QrUdpSocket *sock) {
 }
 
 int32_t qr_udp_recv_from(QrUdpSocket *sock, uint8_t *buf, uint32_t cap, uint32_t timeout_ms, QrPeerAddr *out_peer) {
-    fd_set rfds;
-    FD_ZERO(&rfds);
-    FD_SET(sock->s, &rfds);
-    struct timeval tv;
-    tv.tv_sec  = (long)(timeout_ms / 1000);
-    tv.tv_usec = (long)((timeout_ms % 1000) * 1000);
-    int r = select(0, &rfds, NULL, NULL, &tv);
-    if (r <= 0) return 0;
+    if (timeout_ms > 0) {
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(sock->s, &rfds);
+        struct timeval tv;
+        tv.tv_sec  = (long)(timeout_ms / 1000);
+        tv.tv_usec = (long)((timeout_ms % 1000) * 1000);
+        int r = select(0, &rfds, NULL, NULL, &tv);
+        if (r <= 0) return 0;
+    }
 
     struct sockaddr_in from;
     int from_len = sizeof(from);

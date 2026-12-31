@@ -681,6 +681,11 @@ struct QrVaHevcDecoder {
     uint32_t    pool_generation;
     uint32_t    vpp_w;
     uint32_t    vpp_h;
+    uint32_t    vpp_active_w;
+    uint32_t    vpp_active_h;
+    uint8_t     shadow_boost; // 0=OFF, 1=Dark Detail (+12 br / 1.22x contrast), 2=Strong (+22 br / 1.35x contrast)
+    uint8_t     cb_level;     // Cached level currently baked into cb_buf
+    VABufferID  cb_buf;       // Cached VAProcFilterParameterBufferColorBalance
     VAConfigID  vpp_cfg;
     VAContextID vpp_ctx;
     PoolSlot    vpp_pool[QR_SURFACE_POOL_SIZE];
@@ -744,6 +749,7 @@ static void destroy_contexts(QrVaHevcDecoder *dec) {
         if (dec->vpp_pool[i].surface != VA_INVALID_SURFACE) (void)vaSyncSurface(dec->va_dpy, dec->vpp_pool[i].surface);
         if (dec->pool[i].surface != VA_INVALID_SURFACE)     (void)vaSyncSurface(dec->va_dpy, dec->pool[i].surface);
     }
+    if (dec->cb_buf != VA_INVALID_ID)  { vaDestroyBuffer(dec->va_dpy, dec->cb_buf);   dec->cb_buf = VA_INVALID_ID; dec->cb_level = 0; }
     if (dec->vpp_ctx != VA_INVALID_ID) { vaDestroyContext(dec->va_dpy, dec->vpp_ctx); dec->vpp_ctx = VA_INVALID_ID; }
     if (dec->vpp_cfg != VA_INVALID_ID) { vaDestroyConfig(dec->va_dpy, dec->vpp_cfg);  dec->vpp_cfg = VA_INVALID_ID; }
     if (dec->dec_ctx != VA_INVALID_ID) { vaDestroyContext(dec->va_dpy, dec->dec_ctx); dec->dec_ctx = VA_INVALID_ID; }
@@ -752,6 +758,46 @@ static void destroy_contexts(QrVaHevcDecoder *dec) {
         destroy_pool_slot(dec->va_dpy, &dec->pool[i]);
         destroy_pool_slot(dec->va_dpy, &dec->vpp_pool[i]);
     }
+}
+
+static bool ensure_vpp_context(QrVaHevcDecoder *dec) {
+    if (dec->vpp_ctx != VA_INVALID_ID) return true;
+    uint32_t out_w = (dec->use_vpp && dec->vpp_w > 0) ? dec->vpp_w : dec->disp_w;
+    uint32_t out_h = (dec->use_vpp && dec->vpp_h > 0) ? dec->vpp_h : dec->disp_h;
+    if (out_w == 0 || out_h == 0) return false;
+
+    VAStatus st = vaCreateConfig(dec->va_dpy, VAProfileNone, VAEntrypointVideoProc, NULL, 0, &dec->vpp_cfg);
+    if (st != VA_STATUS_SUCCESS) return false;
+
+    VASurfaceAttrib v_attr;
+    memset(&v_attr, 0, sizeof(v_attr));
+    v_attr.type          = VASurfaceAttribPixelFormat;
+    v_attr.flags         = VA_SURFACE_ATTRIB_SETTABLE;
+    v_attr.value.type    = VAGenericValueTypeInteger;
+    v_attr.value.value.i = (int32_t)VA_FOURCC_BGRX;
+
+    VASurfaceID vsurfs[QR_SURFACE_POOL_SIZE];
+    st = vaCreateSurfaces(dec->va_dpy, VA_RT_FORMAT_RGB32, out_w, out_h, vsurfs, QR_SURFACE_POOL_SIZE, &v_attr, 1);
+    if (st != VA_STATUS_SUCCESS) {
+        vaDestroyConfig(dec->va_dpy, dec->vpp_cfg);
+        dec->vpp_cfg = VA_INVALID_ID;
+        return false;
+    }
+    bool exported = true;
+    for (int i = 0; i < QR_SURFACE_POOL_SIZE; i++) {
+        dec->vpp_pool[i].surface = vsurfs[i];
+        if (!export_slot_dmabuf(dec->va_dpy, &dec->vpp_pool[i], DRM_FORMAT_XRGB8888)) exported = false;
+    }
+    if (!exported || vaCreateContext(dec->va_dpy, dec->vpp_cfg, (int)out_w, (int)out_h, VA_PROGRESSIVE, vsurfs, QR_SURFACE_POOL_SIZE, &dec->vpp_ctx) != VA_STATUS_SUCCESS) {
+        for (int i = 0; i < QR_SURFACE_POOL_SIZE; i++) destroy_pool_slot(dec->va_dpy, &dec->vpp_pool[i]);
+        vaDestroyConfig(dec->va_dpy, dec->vpp_cfg);
+        dec->vpp_cfg = VA_INVALID_ID;
+        dec->vpp_ctx = VA_INVALID_ID;
+        return false;
+    }
+    dec->vpp_active_w = out_w;
+    dec->vpp_active_h = out_h;
+    return true;
 }
 
 static bool configure_from_sps(QrVaHevcDecoder *dec, const HevcSps *sps) {
@@ -841,30 +887,6 @@ static bool configure_from_sps(QrVaHevcDecoder *dec, const HevcSps *sps) {
         return false;
     }
 
-    // Optional VeBox / SFC HQ scaler
-    if (dec->use_vpp && dec->vpp_w > 0 && dec->vpp_h > 0) {
-        st = vaCreateConfig(dec->va_dpy, VAProfileNone, VAEntrypointVideoProc, NULL, 0, &dec->vpp_cfg);
-        if (st == VA_STATUS_SUCCESS) {
-            VASurfaceAttrib v_attr;
-            memset(&v_attr, 0, sizeof(v_attr));
-            v_attr.type          = VASurfaceAttribPixelFormat;
-            v_attr.flags         = VA_SURFACE_ATTRIB_SETTABLE;
-            v_attr.value.type    = VAGenericValueTypeInteger;
-            v_attr.value.value.i = (int32_t)VA_FOURCC_BGRX;
-
-            VASurfaceID vsurfs[QR_SURFACE_POOL_SIZE];
-            st = vaCreateSurfaces(dec->va_dpy, VA_RT_FORMAT_RGB32, dec->vpp_w, dec->vpp_h, vsurfs, QR_SURFACE_POOL_SIZE, &v_attr, 1);
-            if (st == VA_STATUS_SUCCESS) {
-                bool exported = true;
-                for (int i = 0; i < QR_SURFACE_POOL_SIZE; i++) {
-                    dec->vpp_pool[i].surface = vsurfs[i];
-                    if (!export_slot_dmabuf(dec->va_dpy, &dec->vpp_pool[i], DRM_FORMAT_XRGB8888)) exported = false;
-                }
-                if (exported) vaCreateContext(dec->va_dpy, dec->vpp_cfg, (int)dec->vpp_w, (int)dec->vpp_h, VA_PROGRESSIVE, vsurfs, QR_SURFACE_POOL_SIZE, &dec->vpp_ctx);
-            }
-        }
-    }
-
     dec->coded_w    = cw;
     dec->coded_h    = ch;
     dec->disp_w     = dw;
@@ -872,8 +894,14 @@ static bool configure_from_sps(QrVaHevcDecoder *dec, const HevcSps *sps) {
     dec->chroma_idc = sps->chroma_format_idc;
     dec->bit_depth  = bd;
     dec->next_slot  = 0;
-    fprintf(stderr, "[vaapi] Configured HW decoder: %ux%u (coded %ux%u) chroma=%u depth=%u vpp=%d\n",
-            dw, dh, cw, ch, sps->chroma_format_idc, bd, (int)dec->use_vpp);
+
+    // Optional VeBox / SFC HQ scaler or Shadow Boost hardware Procamp
+    if (dec->use_vpp || dec->shadow_boost > 0) {
+        (void)ensure_vpp_context(dec);
+    }
+
+    fprintf(stderr, "[vaapi] Configured HW decoder: %ux%u (coded %ux%u) chroma=%u depth=%u vpp=%d shadow_boost=%u\n",
+            dw, dh, cw, ch, sps->chroma_format_idc, bd, (int)dec->use_vpp, (unsigned)dec->shadow_boost);
     return true;
 }
 
@@ -885,6 +913,7 @@ QrVaHevcDecoder *qr_dec_create(bool use_vpp_hq_scale, uint32_t vpp_out_w, uint32
     dec->dec_ctx = VA_INVALID_ID;
     dec->vpp_cfg = VA_INVALID_ID;
     dec->vpp_ctx = VA_INVALID_ID;
+    dec->cb_buf  = VA_INVALID_ID;
     dec->use_vpp = use_vpp_hq_scale;
     dec->vpp_w   = vpp_out_w;
     dec->vpp_h   = vpp_out_h;
@@ -928,6 +957,23 @@ void qr_dec_set_async(QrVaHevcDecoder *dec, bool enable) {
 
 void qr_dec_set_fence_export(QrVaHevcDecoder *dec, bool enable) {
     if (dec) dec->export_fence = enable;
+}
+
+void qr_dec_set_shadow_boost(QrVaHevcDecoder *dec, uint8_t level) {
+    if (!dec) return;
+    dec->shadow_boost = (level > 2) ? 2 : level;
+    if (dec->cb_buf != VA_INVALID_ID) {
+        vaDestroyBuffer(dec->va_dpy, dec->cb_buf);
+        dec->cb_buf = VA_INVALID_ID;
+        dec->cb_level = 0;
+    }
+    fprintf(stderr, "[vaapi] Hardware Shadow Boost / High-Contrast -> level %u (%s)\n",
+            (unsigned)dec->shadow_boost,
+            dec->shadow_boost == 0 ? "OFF" : (dec->shadow_boost == 1 ? "Dark Detail" : "Strong Dark Boost"));
+}
+
+uint8_t qr_dec_get_shadow_boost(const QrVaHevcDecoder *dec) {
+    return dec ? dec->shadow_boost : 0;
 }
 
 int qr_dec_get_drm_fd(const QrVaHevcDecoder *dec) {
@@ -1553,21 +1599,22 @@ bool qr_dec_decode_frame(
     st = vaEndPicture(dec->va_dpy, dec->dec_ctx);
     if (st != VA_STATUS_SUCCESS) return false;
 
-    // Optional VeBox / SFC HQ scaling (3D engine 0%):
+    // Optional VeBox / SFC HQ scaling and/or Hardware Shadow Boost Procamp (3D engine 0%):
     // Chain VeBox right after VDBox on the same VADisplay so Intel iHD schedules
     // VDBox -> VeBox GPU-side with zero intermediate CPU stall/wakeup bubble!
     PoolSlot *out_slot = curr_slot;
     uint32_t out_w = dec->disp_w;
     uint32_t out_h = dec->disp_h;
     uint32_t vpp_us = 0;
-    const bool chained_vpp = dec->use_vpp && dec->vpp_ctx != VA_INVALID_ID;
+    const bool want_vpp = dec->use_vpp || dec->shadow_boost > 0;
+    const bool chained_vpp = want_vpp && ensure_vpp_context(dec);
     uint64_t vpp_t0 = 0;
 
     if (chained_vpp) {
         vpp_t0 = mono_now_us();
         PoolSlot *vs = &dec->vpp_pool[slot_idx];
         VARectangle sr = { 0, 0, (uint16_t)dec->disp_w, (uint16_t)dec->disp_h };
-        VARectangle dr = { 0, 0, (uint16_t)dec->vpp_w,  (uint16_t)dec->vpp_h  };
+        VARectangle dr = { 0, 0, (uint16_t)dec->vpp_active_w, (uint16_t)dec->vpp_active_h };
         VAProcPipelineParameterBuffer vpp;
         memset(&vpp, 0, sizeof(vpp));
         vpp.surface                = curr_slot->surface;
@@ -1579,6 +1626,37 @@ bool qr_dec_decode_frame(
         vpp.input_color_properties.color_range =
             dec->sps.video_full_range_flag ? VA_SOURCE_RANGE_FULL : VA_SOURCE_RANGE_REDUCED;
         vpp.output_color_properties.color_range = VA_SOURCE_RANGE_FULL;
+
+        // Hardware VeBox ColorBalance Procamp for Shadow Boost / Dark Detail visibility (0% 3D GPU!)
+        if (dec->shadow_boost > 0) {
+            if (dec->cb_buf == VA_INVALID_ID || dec->cb_level != dec->shadow_boost) {
+                if (dec->cb_buf != VA_INVALID_ID) {
+                    vaDestroyBuffer(dec->va_dpy, dec->cb_buf);
+                    dec->cb_buf = VA_INVALID_ID;
+                }
+                VAProcFilterParameterBufferColorBalance cb[3];
+                memset(cb, 0, sizeof(cb));
+                cb[0].type   = VAProcFilterColorBalance;
+                cb[0].attrib = VAProcColorBalanceBrightness;
+                cb[0].value  = (dec->shadow_boost == 1) ? 12.0f : 22.0f;
+                cb[1].type   = VAProcFilterColorBalance;
+                cb[1].attrib = VAProcColorBalanceContrast;
+                cb[1].value  = (dec->shadow_boost == 1) ? 1.22f : 1.35f;
+                cb[2].type   = VAProcFilterColorBalance;
+                cb[2].attrib = VAProcColorBalanceSaturation;
+                cb[2].value  = (dec->shadow_boost == 1) ? 1.08f : 1.12f;
+                if (vaCreateBuffer(dec->va_dpy, dec->vpp_ctx, VAProcFilterParameterBufferType,
+                                   sizeof(VAProcFilterParameterBufferColorBalance), 3, cb, &dec->cb_buf) == VA_STATUS_SUCCESS) {
+                    dec->cb_level = dec->shadow_boost;
+                } else {
+                    dec->cb_buf = VA_INVALID_ID;
+                }
+            }
+            if (dec->cb_buf != VA_INVALID_ID) {
+                vpp.filters     = &dec->cb_buf;
+                vpp.num_filters = 1;
+            }
+        }
 
         VABufferID vbuf = VA_INVALID_ID;
         if (vaCreateBuffer(dec->va_dpy, dec->vpp_ctx, VAProcPipelineParameterBufferType, sizeof(vpp), 1, &vpp, &vbuf) != VA_STATUS_SUCCESS) {
@@ -1597,8 +1675,8 @@ bool qr_dec_decode_frame(
             return false;
         }
         out_slot = vs;
-        out_w    = dec->vpp_w;
-        out_h    = dec->vpp_h;
+        out_w    = dec->vpp_active_w;
+        out_h    = dec->vpp_active_h;
     }
 
     int exported_fence_fd = -1;
