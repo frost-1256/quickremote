@@ -1125,7 +1125,8 @@ pub fn main(init: std.process.Init) !void {
                             latest_df = null;
                             if (c.qr_dec_decode_frame(dec, annexb.ptr, @intCast(annexb.len), busy, &df)) {
                                 frames_decoded += 1;
-                                total_dec_us += df.decode_us + df.vpp_us;
+                                // df.decode_us already spans parse + submit (+ vpp submit when enabled)
+                                total_dec_us += df.decode_us;
                                 total_sync_us += df.sync_us;
                                 live.current_chroma_444 = pr.flags.chroma_444;
                                 need_idr = false;

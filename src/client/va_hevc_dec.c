@@ -1355,7 +1355,10 @@ bool qr_dec_decode_frame(
         uint8_t nt = nals[i].nal_type;
         if (nt == 33) {
             if (!parse_sps(nals[i].nal, nals[i].len, &dec->sps)) return false;
+            const uint32_t prev_gen = dec->pool_generation;
             if (!configure_from_sps(dec, &dec->sps)) return false;
+            // Exclude one-time VA surface/DMA-BUF pool allocation from per-frame decode latency
+            if (dec->pool_generation != prev_gen) t0 = mono_now_us();
         } else if (nt == 34) {
             if (!parse_pps(nals[i].nal, nals[i].len, &dec->pps)) return false;
         } else if (nt <= 21) {
@@ -1647,7 +1650,8 @@ bool qr_dec_decode_frame(
         vpp.surface                = curr_slot->surface;
         vpp.surface_region         = &sr;
         vpp.output_region          = &dr;
-        vpp.filter_flags           = VA_FILTER_SCALING_HQ;
+        const bool same_size = (dec->vpp_active_w == dec->disp_w && dec->vpp_active_h == dec->disp_h);
+        vpp.filter_flags           = same_size ? VA_FILTER_SCALING_FAST : VA_FILTER_SCALING_HQ;
         vpp.surface_color_standard = VAProcColorStandardBT709;
         vpp.output_color_standard  = VAProcColorStandardBT709;
         vpp.input_color_properties.color_range =
