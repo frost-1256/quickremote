@@ -209,6 +209,7 @@ const SharedSession = struct {
     last_rx_us: std.atomic.Value(u64) = .init(0),
     cursor_locked: std.atomic.Value(bool) = .init(false),
     force_idr: std.atomic.Value(bool) = .init(false),
+    nack_streak: std.atomic.Value(u8) = .init(0),
     desired_chroma_444: std.atomic.Value(bool) = .init(true),
     desired_bitrate_bps: std.atomic.Value(u32) = .init(10_000_000),
     desired_fec_permille: std.atomic.Value(u16) = .init(200),
@@ -427,6 +428,7 @@ fn rxInputThread(sh: *SharedSession) void {
                 sh.desired_fec_permille.store(sh.cfg.fec_permille, .release);
                 sh.audio_enabled.store(true, .release);
                 sh.last_rx_us.store(c.qr_win_now_us(), .release);
+                sh.nack_streak.store(0, .release);
                 sh.force_idr.store(true, .release);
                 sh.has_client.store(true, .release);
 
@@ -539,8 +541,12 @@ fn rxInputThread(sh: *SharedSession) void {
                             const now = c.qr_win_now_us();
                             if (now -| last_nack_us >= nack_dedup_us) {
                                 last_nack_us = now;
+                                const prev_ns = sh.nack_streak.load(.acquire);
+                                sh.nack_streak.store(@min(@as(u8, 8), prev_ns +| 1), .release);
                                 sh.force_idr.store(true, .release);
                             }
+                        } else if (fb.loss_permille == 0) {
+                            sh.nack_streak.store(0, .release);
                         }
                     }
                 },
@@ -557,6 +563,8 @@ fn rxInputThread(sh: *SharedSession) void {
                                 std.debug.print("[server] Control: SendSAS (Ctrl+Alt+Del)\n", .{});
                             },
                             .force_idr => {
+                                const prev_ns = sh.nack_streak.load(.acquire);
+                                sh.nack_streak.store(@min(@as(u8, 8), prev_ns +| 1), .release);
                                 sh.force_idr.store(true, .release);
                             },
                             .set_bitrate_kbps => {
@@ -1171,10 +1179,20 @@ pub fn main(init: std.process.Init) !void {
         }
 
         const is_ull = shared.low_latency.load(.acquire);
-        const num_blocks = (total_data_pkts + proto.fec.MAX_DATA_SHARDS - 1) / proto.fec.MAX_DATA_SHARDS;
+        const storm_idr = frame.is_idr and (shared.nack_streak.load(.acquire) >= 2);
+        // Under severe packet-loss storms (consecutive NACKs), split recovery IDR into <=16-shard
+        // blocks with up to 100% parity (k<=16, p=k -> survives 50% random/alternating UDP loss!).
+        const storm_blocks = @min(
+            proto.assembler.FecFrameAssembler.MAX_BLOCKS,
+            (total_data_pkts + proto.fec.MAX_PARITY_SHARDS - 1) / proto.fec.MAX_PARITY_SHARDS,
+        );
+        const normal_blocks = (total_data_pkts + proto.fec.MAX_DATA_SHARDS - 1) / proto.fec.MAX_DATA_SHARDS;
+        const num_blocks = if (storm_idr) @max(normal_blocks, storm_blocks) else normal_blocks;
         const base_fec_permille = if (is_ull) @max(shared.desired_fec_permille.load(.acquire), @as(u16, 250)) else shared.desired_fec_permille.load(.acquire);
         // Protect recovery IDRs with extra parity so a burst drop never forces a 2nd IDR freeze!
-        const fec_permille: u16 = if (frame.is_idr and base_fec_permille > 0)
+        const fec_permille: u16 = if (storm_idr)
+            1000
+        else if (frame.is_idr and base_fec_permille > 0)
             @min(@as(u16, 350), base_fec_permille + base_fec_permille / 2)
         else
             base_fec_permille;
@@ -1211,7 +1229,12 @@ pub fn main(init: std.process.Init) !void {
             const blocks_left = num_blocks - bi;
             const data_pkts = (rem_data + blocks_left - 1) / blocks_left;
             const use_fec = (fec_permille > 0);
-            const min_parity: usize = if (frame.is_idr) (if (is_ull) 5 else 4) else (if (is_ull) 3 else 2);
+            const min_parity: usize = if (storm_idr)
+                @min(proto.fec.MAX_PARITY_SHARDS, data_pkts)
+            else if (frame.is_idr)
+                (if (is_ull) 5 else 4)
+            else
+                (if (is_ull) 3 else 2);
             const parity_pkts: usize = if (use_fec)
                 @min(proto.fec.MAX_PARITY_SHARDS, @max(min_parity, (data_pkts * fec_permille + 999) / 1000))
             else

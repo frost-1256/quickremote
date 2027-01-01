@@ -733,26 +733,38 @@ pub fn main(init: std.process.Init) !void {
     var connected = false;
 
     const t_hs0 = c.qr_posix_now_us();
-    for (0..10) |_| {
-        _ = c.qr_posix_udp_send(udp_fd, &tx_buf, proto.wire.COMMON_HEADER_SIZE + @sizeOf(proto.crypto.HandshakeClientMsg));
+    const hs_pkt_len = proto.wire.COMMON_HEADER_SIZE + @sizeOf(proto.crypto.HandshakeClientMsg);
+    // Up to 24 x 250ms = 6.0s retry budget (survives brief Tailscale/Wi-Fi blackouts);
+    // normal clean connections still finish in 1 RTT (~15-45ms) on attempt 0.
+    for (0..24) |attempt| {
+        _ = c.qr_posix_udp_send(udp_fd, &tx_buf, hs_pkt_len);
+        if (attempt >= 2) {
+            // Send a redundant pair during heavy packet loss so handshake punches through 50%+ loss
+            _ = c.qr_posix_udp_send(udp_fd, &tx_buf, hs_pkt_len);
+        }
         var r_udp = false;
         _ = c.qr_posix_poll2(udp_fd, -1, 250, &r_udp, null);
         if (!r_udp) continue;
-        var source: c.QrRxInfo = undefined;
-        if (c.qr_posix_udp_recv_batch(udp_fd, &rx_buf, rx_buf.len, &source, 1) != 1) continue;
-        const n = source.len;
-        if (n == proto.wire.COMMON_HEADER_SIZE + @sizeOf(proto.crypto.HandshakeServerMsg)) {
-            const smsg = std.mem.bytesToValue(
-                proto.crypto.HandshakeServerMsg,
-                rx_buf[proto.wire.COMMON_HEADER_SIZE..][0..@sizeOf(proto.crypto.HandshakeServerMsg)],
-            );
-            const fin = client_hs.finalize(smsg) catch continue;
-            c.qr_posix_udp_accept_peer(&source);
-            cipher = fin.cipher;
-            server_resp = fin.resp;
-            connected = true;
-            break;
+        // Drain any queued packets in case a stale datagram arrived before the handshake response
+        var drain: usize = 0;
+        while (drain < 8) : (drain += 1) {
+            var source: c.QrRxInfo = undefined;
+            if (c.qr_posix_udp_recv_batch(udp_fd, &rx_buf, rx_buf.len, &source, 1) != 1) break;
+            const n = source.len;
+            if (n == proto.wire.COMMON_HEADER_SIZE + @sizeOf(proto.crypto.HandshakeServerMsg)) {
+                const smsg = std.mem.bytesToValue(
+                    proto.crypto.HandshakeServerMsg,
+                    rx_buf[proto.wire.COMMON_HEADER_SIZE..][0..@sizeOf(proto.crypto.HandshakeServerMsg)],
+                );
+                const fin = client_hs.finalize(smsg) catch continue;
+                c.qr_posix_udp_accept_peer(&source);
+                cipher = fin.cipher;
+                server_resp = fin.resp;
+                connected = true;
+                break;
+            }
         }
+        if (connected) break;
     }
     if (!connected) {
         std.debug.print("[client] Handshake timeout connecting to {s}:{d}\n", .{ cfg.host, cfg.port });
@@ -1373,9 +1385,9 @@ pub fn main(init: std.process.Init) !void {
         // 3. Periodic Feedback + Keepalive (every 50ms) + 2Hz Performance HUD (when Ctrl+Alt+O is ON)
         if (now_us - last_fb_us >= 50_000) {
             last_fb_us = now_us;
-            // A lost NACK on a static desktop has no subsequent video packet
-            // to retrigger recovery. Retry at a bounded cadence.
-            if (need_idr and now_us -| @max(last_nack_us, t_stream_start) >= 400_000) {
+            // A lost NACK on a static desktop or after a Wi-Fi blackout has no subsequent video packet
+            // to retrigger recovery. Retry at 250ms cadence to escalate server into Storm-Proof IDR FEC.
+            if (need_idr and now_us -| @max(last_nack_us, t_stream_start) >= 250_000) {
                 last_nack_us = now_us;
                 sendControl(udp_fd, &cipher, &tx_buf, .force_idr, 0, 0);
             }
