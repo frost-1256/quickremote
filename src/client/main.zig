@@ -291,9 +291,9 @@ const InputSender = struct {
     discrete_seq: u32 = 1,
     motion_seq: u32 = 1,
     rel_seq: u32 = 1,
-    /// 4-deep relative mouse history ring (64 B): recovers up to 3 consecutive Wi-Fi drops
-    /// with ZERO lost camera movement and ZERO double-delta stutter!
-    rel_history: [4]proto.wire.InputEvent = undefined,
+    /// 6-deep relative mouse history ring (96 B): recovers up to 5 consecutive Wi-Fi drops
+    /// (20-24 ms of continuous loss) with ZERO lost camera movement and ZERO double-delta stutter!
+    rel_history: [6]proto.wire.InputEvent = undefined,
     rel_history_len: usize = 0,
     last_rel_us: u64 = 0,
     history: [4]proto.wire.InputEvent = undefined,
@@ -337,27 +337,26 @@ const InputSender = struct {
             .y = ev.y,
         };
 
-        // Relative deltas carry a 4-deep sliding history so up to 3 consecutive Wi-Fi packet
-        // drops recover seamlessly with zero lost camera motion. Reset across pauses or key edges.
-        if (kind != .mouse_rel) {
+        // Relative deltas carry a 6-deep sliding history so up to 5 consecutive Wi-Fi packet
+        // drops recover seamlessly with zero lost camera motion.
+        // ONLY reset history on switch to desktop mouse_abs — NEVER on WASD/clicks/scroll while aiming!
+        if (kind == .mouse_abs) {
             self.rel_history_len = 0;
         }
         if (is_motion) {
             const now = c.qr_posix_now_us();
-            var rel_bundle: [4]proto.wire.InputEvent = undefined;
+            var rel_bundle: [6]proto.wire.InputEvent = undefined;
             var payload: []const u8 = std.mem.asBytes(&ie);
             if (kind == .mouse_rel) {
-                if (now -| self.last_rel_us > 32_000) {
+                if (now -| self.last_rel_us > 60_000) {
                     self.rel_history_len = 0;
                 }
-                if (self.rel_history_len < 4) {
+                if (self.rel_history_len < 6) {
                     self.rel_history[self.rel_history_len] = ie;
                     self.rel_history_len += 1;
                 } else {
-                    self.rel_history[0] = self.rel_history[1];
-                    self.rel_history[1] = self.rel_history[2];
-                    self.rel_history[2] = self.rel_history[3];
-                    self.rel_history[3] = ie;
+                    inline for (0..5) |k| self.rel_history[k] = self.rel_history[k + 1];
+                    self.rel_history[5] = ie;
                 }
                 self.last_rel_us = now;
                 for (0..self.rel_history_len) |i| rel_bundle[i] = self.rel_history[i];
@@ -988,7 +987,7 @@ pub fn main(init: std.process.Init) !void {
         }
         if (incomplete_fid != null) {
             const st_dl = assembler.stallInfo();
-            const stall_limit_us: u64 = if (st_dl.has_ready_successor) 35_000 else 90_000;
+            const stall_limit_us: u64 = if (st_dl.has_ready_successor) 85_000 else 180_000;
             deadline = @min(deadline, incomplete_since_us + stall_limit_us);
         }
         if (wl) |p| {
@@ -1273,9 +1272,9 @@ pub fn main(init: std.process.Init) !void {
                             }
                         }
                     }
-                    if (latest_df != null or in_flight.count >= 3) break;
+                    if (latest_df != null or in_flight.count >= 2) break;
                 }
-                if (latest_df != null or in_flight.count >= 3 or live.batch_count < c.QR_RX_BATCH) break;
+                if (latest_df != null or in_flight.count >= 2 or live.batch_count < c.QR_RX_BATCH) break;
             }
             // Fast-path reap: if GPU already completed a queued frame during UDP drain, present newest immediately!
             if (latest_df == null and in_flight.count > 0) {
@@ -1352,7 +1351,7 @@ pub fn main(init: std.process.Init) !void {
                     incomplete_fid = ifid;
                     incomplete_since_us = now_us;
                 } else {
-                    const limit_us: u64 = if (st.has_ready_successor) 35_000 else 90_000;
+                    const limit_us: u64 = if (st.has_ready_successor) 85_000 else 180_000;
                     if (now_us -| incomplete_since_us >= limit_us) {
                         if (assembler.expireIncomplete()) |dropped_fid| {
                             need_idr = true;
