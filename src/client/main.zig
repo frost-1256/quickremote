@@ -852,10 +852,9 @@ pub fn main(init: std.process.Init) !void {
     if (cfg.gpu_boost) _ = c.qr_posix_gpu_boost_enable();
     defer if (cfg.gpu_boost) c.qr_posix_gpu_boost_restore();
 
-    // Tune scheduler and try mlockall BEFORE VA-API allocates large GPU mappings (prevents 8 MiB RLIMIT_MEMLOCK ENOMEM)
+    // Tune scheduler before VA-API init (do NOT use mlockall(MCL_FUTURE) before driver mmaps!)
     c.qr_posix_tune_realtime();
     if (cfg.busy_poll) c.qr_posix_udp_set_busy_poll(udp_fd, 50);
-    const all_locked = c.qr_posix_lock_memory();
 
     const eff_vpp = cfg.use_vpp and !cfg.ultra_low_latency;
     const dec = c.qr_dec_create(eff_vpp, cfg.vpp_w, cfg.vpp_h) orelse return error.DecoderInitFailed;
@@ -919,15 +918,15 @@ pub fn main(init: std.process.Init) !void {
         .drm = drm,
         .dec = dec,
         .audio = audio,
-        .mouse_interval_us = if (cfg.ultra_low_latency) 2_000 else 4_000,
+        // Keep 250 Hz (4 ms, 0 us on first edge) in ALL modes including --ull:
+        // 500-1000 Hz client TX collides with half-duplex Wi-Fi RX A-MPDU and causes mouse clumps!
+        .mouse_interval_us = 4_000,
     };
-    if (!all_locked) {
-        // Selectively pin hot crypto/RX/input/assembler buffers even under strict 8 MiB RLIMIT_MEMLOCK!
-        _ = c.qr_posix_lock_range(&tx_buf, tx_buf.len);
-        _ = c.qr_posix_lock_range(&rx_buf, rx_buf.len);
-        _ = c.qr_posix_lock_range(&live, @sizeOf(LiveIo));
-        _ = c.qr_posix_lock_range(&assembler, @sizeOf(FecFrameAssembler));
-    }
+    // Selectively pin only our hot crypto/RX/input/assembler buffers (safe under 8 MiB RLIMIT_MEMLOCK)
+    _ = c.qr_posix_lock_range(&tx_buf, tx_buf.len);
+    _ = c.qr_posix_lock_range(&rx_buf, rx_buf.len);
+    _ = c.qr_posix_lock_range(&live, @sizeOf(LiveIo));
+    _ = c.qr_posix_lock_range(&assembler, @sizeOf(FecFrameAssembler));
     if (wl != null) c.qr_dec_set_service(dec, LiveIo.duringDecode, &live);
     var sampled_fid: ?u32 = null;
     var owd: proto.congestion.OwdEstimator = .{};
@@ -1179,8 +1178,40 @@ pub fn main(init: std.process.Init) !void {
                                     .failed => continue,
                                     .pending => {
                                         var rf_gate = false;
-                                        _ = c.qr_posix_ppoll4_us(-1, -1, -1, in_flight.headFenceFd(), false, 4_000, null, null, null, &rf_gate);
-                                        if (!rf_gate) break;
+                                        var r_ui_gate = false;
+                                        var w_ui_gate = false;
+                                        var gate_ui_fd: c_int = -1;
+                                        if (wl) |p| {
+                                            const prep = c.qr_wl_prepare_poll(p, &w_ui_gate);
+                                            if (prep < 0) {
+                                                live.stopped = true;
+                                                break;
+                                            }
+                                            if (prep > 0) {
+                                                if (!c.qr_wl_dispatch_pending(p, false)) {
+                                                    live.stopped = true;
+                                                    break;
+                                                }
+                                                const t_g = c.qr_posix_now_us();
+                                                c.qr_wl_tick_repeat(p, t_g);
+                                                if (!live.events(t_g)) return;
+                                                continue;
+                                            }
+                                            gate_ui_fd = ui_fd;
+                                        }
+                                        _ = c.qr_posix_ppoll4_us(-1, gate_ui_fd, -1, in_flight.headFenceFd(), w_ui_gate, 4_000, null, &r_ui_gate, null, &rf_gate);
+                                        if (gate_ui_fd >= 0) {
+                                            if (wl) |p| {
+                                                if (!c.qr_wl_dispatch_pending(p, r_ui_gate)) {
+                                                    live.stopped = true;
+                                                    break;
+                                                }
+                                                const t_g = c.qr_posix_now_us();
+                                                c.qr_wl_tick_repeat(p, t_g);
+                                                if (!live.events(t_g)) return;
+                                            }
+                                        }
+                                        if (!rf_gate and !r_ui_gate) break;
                                     },
                                 }
                             }

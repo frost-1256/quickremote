@@ -1589,9 +1589,7 @@ uint64_t qr_posix_now_us(void) {
 }
 
 bool qr_posix_lock_memory(void) {
-    // Pin hot FEC/crypto/audio/input pages in RAM so >90% RAM pressure never causes page-fault stutters.
-    // Fallback to MCL_CURRENT if RLIMIT_MEMLOCK rejects MCL_FUTURE.
-    if (mlockall(MCL_CURRENT | MCL_FUTURE) == 0) return true;
+    // Only lock current pages (never MCL_FUTURE, which breaks subsequent GPU/Wayland mmaps under 8 MiB RLIMIT_MEMLOCK)
     return mlockall(MCL_CURRENT) == 0;
 }
 
