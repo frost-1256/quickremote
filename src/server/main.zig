@@ -210,6 +210,7 @@ const SharedSession = struct {
     cursor_locked: std.atomic.Value(bool) = .init(false),
     force_idr: std.atomic.Value(bool) = .init(false),
     nack_streak: std.atomic.Value(u8) = .init(0),
+    last_owd_us: std.atomic.Value(i32) = .init(0),
     desired_chroma_444: std.atomic.Value(bool) = .init(true),
     desired_bitrate_bps: std.atomic.Value(u32) = .init(10_000_000),
     desired_fec_permille: std.atomic.Value(u16) = .init(200),
@@ -429,6 +430,7 @@ fn rxInputThread(sh: *SharedSession) void {
                 sh.audio_enabled.store(true, .release);
                 sh.last_rx_us.store(c.qr_win_now_us(), .release);
                 sh.nack_streak.store(0, .release);
+                sh.last_owd_us.store(0, .release);
                 sh.force_idr.store(true, .release);
                 sh.has_client.store(true, .release);
 
@@ -532,10 +534,18 @@ fn rxInputThread(sh: *SharedSession) void {
                         if (!has_nack and last_feedback_echo == fb.echo_send_ts_us) continue;
                         last_feedback_echo = fb.echo_send_ts_us;
                         const act = bc.onFeedback(fb.queuing_delay_us, fb.loss_permille, fb.max_burst_loss, has_nack);
+                        sh.last_owd_us.store(fb.queuing_delay_us, .release);
                         if (act.bitrate_changed) {
                             sh.desired_bitrate_bps.store(act.new_bitrate_bps, .release);
                         }
-                        const min_fec = if (bc.low_latency) @max(sh.cfg.fec_permille, @as(u16, 250)) else sh.cfg.fec_permille;
+                        // Under standing bufferbloat (>45ms OWD), relax FEC floor to 15% to drain router queue faster
+                        const bloated = (fb.queuing_delay_us > 45_000 and fb.loss_permille == 0);
+                        const min_fec: u16 = if (bloated)
+                            @min(sh.cfg.fec_permille, @as(u16, 150))
+                        else if (bc.low_latency)
+                            @max(sh.cfg.fec_permille, @as(u16, 250))
+                        else
+                            sh.cfg.fec_permille;
                         sh.desired_fec_permille.store(@max(min_fec, act.fec_permille), .release);
                         if (has_nack) {
                             const now = c.qr_win_now_us();
@@ -1179,7 +1189,14 @@ pub fn main(init: std.process.Init) !void {
         }
 
         const is_ull = shared.low_latency.load(.acquire);
-        const storm_idr = frame.is_idr and (shared.nack_streak.load(.acquire) >= 2);
+        const cur_owd = shared.last_owd_us.load(.acquire);
+        // Only engage 50%-loss Storm IDR when OWD is NOT bloated (<45ms) and IDR is compact (<=48 shards):
+        // dumping 2x parity into an already-congested 200-300ms Wi-Fi queue worsens bufferbloat!
+        const storm_idr = frame.is_idr and
+            (shared.nack_streak.load(.acquire) >= 2) and
+            (cur_owd < 45_000) and
+            (total_data_pkts <= 48);
+        if (storm_idr) shared.nack_streak.store(0, .release);
         // Under severe packet-loss storms (consecutive NACKs), split recovery IDR into <=16-shard
         // blocks with up to 100% parity (k<=16, p=k -> survives 50% random/alternating UDP loss!).
         const storm_blocks = @min(
@@ -1188,7 +1205,8 @@ pub fn main(init: std.process.Init) !void {
         );
         const normal_blocks = (total_data_pkts + proto.fec.MAX_DATA_SHARDS - 1) / proto.fec.MAX_DATA_SHARDS;
         const num_blocks = if (storm_idr) @max(normal_blocks, storm_blocks) else normal_blocks;
-        const base_fec_permille = if (is_ull) @max(shared.desired_fec_permille.load(.acquire), @as(u16, 250)) else shared.desired_fec_permille.load(.acquire);
+        const raw_fec = shared.desired_fec_permille.load(.acquire);
+        const base_fec_permille = if (is_ull and cur_owd <= 45_000) @max(raw_fec, @as(u16, 250)) else raw_fec;
         // Protect recovery IDRs with extra parity so a burst drop never forces a 2nd IDR freeze!
         const fec_permille: u16 = if (storm_idr)
             1000

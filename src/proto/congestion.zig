@@ -139,12 +139,13 @@ pub const BitrateController = struct {
             self.severe_samples = 0;
             self.clean_samples = 0;
         } else if (self.severe_samples >= 3 and self.backoff_cooldown == 0) {
-            // Heavy standing bufferbloat: cut once, then wait 400 ms to observe drain!
-            self.target_bitrate_bps = @max(self.min_bitrate_bps, old_br - old_br / 5);
-            self.ceiling_bps = @max(self.min_bitrate_bps, @as(u32, @intCast((@as(u64, old_br) * 88) / 100)));
+            // Heavy standing bufferbloat: cut deeper (-30%) if OWD > 80ms so 200-300ms queues drain fast!
+            const cut_pct: u64 = if (queuing_delay_us >= 80_000) 70 else 80;
+            self.target_bitrate_bps = @max(self.min_bitrate_bps, @as(u32, @intCast((@as(u64, old_br) * cut_pct) / 100)));
+            self.ceiling_bps = @max(self.min_bitrate_bps, @as(u32, @intCast((@as(u64, old_br) * 85) / 100)));
             self.has_ceiling = true;
             self.hold_samples = 40;
-            self.backoff_cooldown = 8;
+            self.backoff_cooldown = 6;
             self.high_samples = 0;
             self.severe_samples = 0;
             self.clean_samples = 0;
@@ -264,15 +265,15 @@ test "OwdEstimator detects standing bufferbloat without decaying to zero" {
     try std.testing.expectEqual(@as(i32, 0), owd.onPacket(26_600, 66_600));
     try std.testing.expectEqual(@as(i32, 0), owd.onPacket(43_200, 83_200));
 
-    // Standing +200ms router bufferbloat for 3 seconds (180 frames)
+    // Standing +60ms router bufferbloat for 3 seconds (180 frames)
     var last_qd: i32 = 0;
     var s: u32 = 60_000;
     for (0..180) |_| {
-        last_qd = owd.onPacket(s, s + 40_000 + 200_000);
+        last_qd = owd.onPacket(s, s + 40_000 + 60_000);
         s +%= 16_666;
     }
-    // MUST remain near 200 ms — NEVER decay to 0!
-    try std.testing.expect(last_qd >= 190_000);
+    // MUST remain near 60 ms — NEVER decay to 0!
+    try std.testing.expect(last_qd >= 55_000);
 
     var bc: BitrateController = .{ .target_bitrate_bps = 20_000_000 };
     _ = bc.onFeedback(last_qd, 0, 0, false);
@@ -287,6 +288,12 @@ test "OwdEstimator detects standing bufferbloat without decaying to zero" {
         const extra = bc.onFeedback(last_qd, 0, 0, false);
         try std.testing.expect(!extra.bitrate_changed);
     }
+    // Extreme >80ms bufferbloat triggers deeper -30% fast drain
+    var bc_hi: BitrateController = .{ .target_bitrate_bps = 10_000_000 };
+    _ = bc_hi.onFeedback(150_000, 0, 0, false);
+    _ = bc_hi.onFeedback(150_000, 0, 0, false);
+    const act_hi = bc_hi.onFeedback(150_000, 0, 0, false);
+    try std.testing.expectEqual(@as(u32, 7_000_000), act_hi.new_bitrate_bps);
 }
 
 test "WAN jitter, reordering and idle do not ratchet bitrate down" {

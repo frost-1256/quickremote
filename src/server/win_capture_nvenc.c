@@ -363,6 +363,46 @@ static void destroy_nvenc_session(QrServerEngine *eng) {
     eng->encoder = NULL;
 }
 
+static void apply_rc_params(NV_ENC_RC_PARAMS *rc, uint32_t bitrate_bps, uint32_t fps) {
+    uint32_t fps_safe = fps > 0 ? fps : 60;
+    // Tighter VBV at low bitrates so congestion cuts drain Wi-Fi router queues immediately
+    uint32_t vbv_frames_num = (bitrate_bps <= 6000000u) ? 3u : 5u; // 1.5 frames <=6Mbps, 2.5 frames >6Mbps
+    uint32_t vbv_sz = (uint32_t)(((uint64_t)bitrate_bps * vbv_frames_num) / ((uint64_t)fps_safe * 2u));
+    if (vbv_sz < 100000u) vbv_sz = 100000u;
+
+    rc->rateControlMode = NV_ENC_PARAMS_RC_VBR;
+    rc->averageBitRate  = bitrate_bps;
+    rc->maxBitRate      = (bitrate_bps * 23u) / 20u; // Tight +15% peak cap so VBR cannot overshoot link
+    rc->vbvBufferSize   = vbv_sz;
+    rc->vbvInitialDelay = vbv_sz;
+
+    // Bitrate-adaptive maxQP: a fixed low maxQP=34 forces NVENC to ignore br=2-6Mbps and blast
+    // 10-15Mbps on busy 3D games, causing 300ms Wi-Fi bufferbloat! Relax maxQP as bitrate drops
+    // so NVENC ALWAYS obeys congestion control while keeping sharp quality at high bitrates.
+    rc->enableMaxQP = 1;
+    if (bitrate_bps >= 12000000u) {
+        rc->maxQP.qpInterP = 36;
+        rc->maxQP.qpInterB = 36;
+        rc->maxQP.qpIntra  = 32;
+    } else if (bitrate_bps >= 7000000u) {
+        rc->maxQP.qpInterP = 42;
+        rc->maxQP.qpInterB = 42;
+        rc->maxQP.qpIntra  = 38;
+    } else if (bitrate_bps >= 4000000u) {
+        rc->maxQP.qpInterP = 47;
+        rc->maxQP.qpInterB = 47;
+        rc->maxQP.qpIntra  = 43;
+    } else {
+        rc->maxQP.qpInterP = 51;
+        rc->maxQP.qpInterB = 51;
+        rc->maxQP.qpIntra  = 47;
+    }
+    rc->enableMinQP    = 1;
+    rc->minQP.qpInterP = 16;
+    rc->minQP.qpInterB = 16;
+    rc->minQP.qpIntra  = 18;
+}
+
 static bool init_nvenc(QrServerEngine *eng, const QrEncoderConfig *cfg) {
     if (!eng->nvenc_dll) {
         eng->nvenc_dll = LoadLibraryA("nvEncodeAPI64.dll");
@@ -420,23 +460,8 @@ static bool init_nvenc(QrServerEngine *eng, const QrEncoderConfig *cfg) {
     eng->enc_cfg.gopLength   = NVENC_INFINITE_GOPLENGTH;
     eng->enc_cfg.frameIntervalP = 1; // No B-frames (zero reorder delay)
 
-    // Allow a short motion burst while retaining a bounded VBR peak.
-    uint32_t fps_safe = cfg->fps > 0 ? cfg->fps : 60;
-    uint32_t vbv_3f   = (cfg->bitrate_bps / fps_safe) * 3;
-    if (vbv_3f < 150000) vbv_3f = 150000;
-    eng->enc_cfg.rcParams.rateControlMode = NV_ENC_PARAMS_RC_VBR;
-    eng->enc_cfg.rcParams.averageBitRate  = cfg->bitrate_bps;
-    eng->enc_cfg.rcParams.maxBitRate      = (cfg->bitrate_bps * 5) / 4;
-    eng->enc_cfg.rcParams.vbvBufferSize   = vbv_3f;
-    eng->enc_cfg.rcParams.vbvInitialDelay = vbv_3f;
-    eng->enc_cfg.rcParams.enableMaxQP     = 1;
-    eng->enc_cfg.rcParams.maxQP.qpInterP  = 34;
-    eng->enc_cfg.rcParams.maxQP.qpInterB  = 34;
-    eng->enc_cfg.rcParams.maxQP.qpIntra   = 30;
-    eng->enc_cfg.rcParams.enableMinQP     = 1;
-    eng->enc_cfg.rcParams.minQP.qpInterP  = 16;
-    eng->enc_cfg.rcParams.minQP.qpInterB  = 16;
-    eng->enc_cfg.rcParams.minQP.qpIntra   = 18;
+    // Strictly bounded VBR with bitrate-adaptive maxQP so congestion control actually drains queues!
+    apply_rc_params(&eng->enc_cfg.rcParams, cfg->bitrate_bps, cfg->fps);
     eng->enc_cfg.rcParams.enableLookahead = 0;
     eng->enc_cfg.rcParams.multiPass = NV_ENC_MULTI_PASS_DISABLED;
     // Keep Spatial/Temporal AQ OFF so NVENC runs 100% on dedicated fixed-function NVENC silicon
@@ -625,14 +650,8 @@ bool qr_engine_reacquire_duplication(QrServerEngine *eng) {
 
 bool qr_engine_set_bitrate(QrServerEngine *eng, uint32_t new_bitrate_bps) {
     if (!eng || !eng->encoder || eng->pending_input) return false;
-    uint32_t fps_safe = eng->fps > 0 ? eng->fps : 60;
-    uint32_t vbv_3f   = (new_bitrate_bps / fps_safe) * 3;
-    if (vbv_3f < 150000) vbv_3f = 150000;
     const NV_ENC_RC_PARAMS previous = eng->enc_cfg.rcParams;
-    eng->enc_cfg.rcParams.averageBitRate  = new_bitrate_bps;
-    eng->enc_cfg.rcParams.maxBitRate      = (new_bitrate_bps * 5) / 4;
-    eng->enc_cfg.rcParams.vbvBufferSize   = vbv_3f;
-    eng->enc_cfg.rcParams.vbvInitialDelay = vbv_3f;
+    apply_rc_params(&eng->enc_cfg.rcParams, new_bitrate_bps, eng->fps);
 
     NV_ENC_RECONFIGURE_PARAMS rec;
     memset(&rec, 0, sizeof(rec));
