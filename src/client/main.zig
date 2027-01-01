@@ -1151,6 +1151,9 @@ pub fn main(init: std.process.Init) !void {
                             sampled_fid = vh.frame_id;
                             last_server_ts_us = opened.header.send_ts_us;
                             last_owd_us = owd.onPacket(last_server_ts_us, live.recv_us);
+                            // Under severe shared Wi-Fi airtime contention (>45ms OWD), relax mouse TX
+                            // from 250Hz (4ms) to 166Hz (6ms, 0us first edge) to cut half-duplex collisions!
+                            live.mouse_interval_us = if (last_owd_us > 45_000) 6_000 else 4_000;
                         }
                         const chunk = opened.plaintext[proto.wire.VIDEO_HEADER_SIZE..];
                         const nack_cd_us: u64 = if (cfg.ultra_low_latency) 30_000 else 45_000;

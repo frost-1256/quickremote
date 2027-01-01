@@ -211,6 +211,7 @@ const SharedSession = struct {
     force_idr: std.atomic.Value(bool) = .init(false),
     nack_streak: std.atomic.Value(u8) = .init(0),
     last_owd_us: std.atomic.Value(i32) = .init(0),
+    last_loss_permille: std.atomic.Value(u16) = .init(0),
     desired_chroma_444: std.atomic.Value(bool) = .init(true),
     desired_bitrate_bps: std.atomic.Value(u32) = .init(10_000_000),
     desired_fec_permille: std.atomic.Value(u16) = .init(200),
@@ -273,7 +274,7 @@ fn rxInputThread(sh: *SharedSession) void {
     var has_rx_cipher = false;
     var cur_peer: c.QrPeerAddr = .{ .ipv4_be = 0, .port_be = 0 };
     var bc: proto.congestion.BitrateController = .{
-        .min_bitrate_bps = 2_000_000,
+        .min_bitrate_bps = 1_000_000, // 1.0 Mbps emergency floor for heavily congested shared Wi-Fi / WAN
         .max_bitrate_bps = 25_000_000, // 25 Mbps cap: visually lossless at 1680x1050 HEVC without overflowing Wi-Fi/WAN AP queues
         .target_bitrate_bps = sh.cfg.bitrate_bps,
         .ceiling_bps = 25_000_000,
@@ -431,6 +432,7 @@ fn rxInputThread(sh: *SharedSession) void {
                 sh.last_rx_us.store(c.qr_win_now_us(), .release);
                 sh.nack_streak.store(0, .release);
                 sh.last_owd_us.store(0, .release);
+                sh.last_loss_permille.store(0, .release);
                 sh.force_idr.store(true, .release);
                 sh.has_client.store(true, .release);
 
@@ -535,18 +537,20 @@ fn rxInputThread(sh: *SharedSession) void {
                         last_feedback_echo = fb.echo_send_ts_us;
                         const act = bc.onFeedback(fb.queuing_delay_us, fb.loss_permille, fb.max_burst_loss, has_nack);
                         sh.last_owd_us.store(fb.queuing_delay_us, .release);
+                        sh.last_loss_permille.store(fb.loss_permille, .release);
                         if (act.bitrate_changed) {
                             sh.desired_bitrate_bps.store(act.new_bitrate_bps, .release);
                         }
-                        // Under standing bufferbloat (>45ms OWD), relax FEC floor to 15% to drain router queue faster
-                        const bloated = (fb.queuing_delay_us > 45_000 and fb.loss_permille == 0);
+                        // Under standing bufferbloat (>35ms OWD) with 0% loss, drop FEC floor to 0%
+                        // to slash Wi-Fi airtime PPS by ~35% and drain the router queue immediately!
+                        const bloated = (fb.queuing_delay_us > 35_000 and fb.loss_permille == 0 and !has_nack);
                         const min_fec: u16 = if (bloated)
-                            @min(sh.cfg.fec_permille, @as(u16, 150))
+                            0
                         else if (bc.low_latency)
                             @max(sh.cfg.fec_permille, @as(u16, 250))
                         else
                             sh.cfg.fec_permille;
-                        sh.desired_fec_permille.store(@max(min_fec, act.fec_permille), .release);
+                        sh.desired_fec_permille.store(if (bloated) 0 else @max(min_fec, act.fec_permille), .release);
                         if (has_nack) {
                             const now = c.qr_win_now_us();
                             if (now -| last_nack_us >= nack_dedup_us) {
@@ -782,7 +786,8 @@ fn audioTxThread(sh: *SharedSession) void {
 
             const is_reset = stream_reset or force_reset;
             force_reset = false;
-            const redundant = !use_pcm and !is_reset and previous_len != 0 and sh.audio_red.load(.acquire);
+            const audio_bloated = (sh.last_owd_us.load(.acquire) > 45_000 and sh.last_loss_permille.load(.acquire) == 0);
+            const redundant = !use_pcm and !is_reset and !audio_bloated and previous_len != 0 and sh.audio_red.load(.acquire);
             const ah: proto.wire.AudioHeader = .{
                 .seq = audio_seq,
                 .flags = if (use_pcm)
@@ -974,6 +979,7 @@ pub fn main(init: std.process.Init) !void {
     var idr_wait_start_us: u64 = 0;
     var idr_reacquired: bool = false;
     var last_wake_us: u64 = 0;
+    var last_video_tx_us: u64 = 0;
 
     while (true) {
         const now_loop = c.qr_win_now_us();
@@ -1023,12 +1029,12 @@ pub fn main(init: std.process.Init) !void {
             }
         }
 
-        // Apply dynamic OWD congestion control bitrate updates with hysteresis (>=10% delta & >=500ms interval)
-        // so nvEncReconfigureEncoder never stalls the RTX 3080 NVENC pipeline 20x/sec during heavy 3D games!
+        // Apply dynamic OWD congestion control bitrate updates with hysteresis (>=10% delta & >=250ms drop / 600ms rise)
+        // Lower min threshold to 300 kbps so 2M -> 1.5M -> 1.0M emergency throttling engages immediately!
         const want_br = shared.desired_bitrate_bps.load(.acquire);
         if (want_br != applied_bitrate) {
             const diff_br = if (want_br > applied_bitrate) want_br - applied_bitrate else applied_bitrate - want_br;
-            const threshold = @max(@as(u32, 1_000_000), applied_bitrate / 10);
+            const threshold = @max(@as(u32, 300_000), applied_bitrate / 10);
             const now_br = c.qr_win_now_us();
             const is_drop = want_br < applied_bitrate;
             if (diff_br >= threshold and (now_br - last_br_reconfig_us >= (if (is_drop) @as(u64, 250_000) else @as(u64, 600_000)))) {
@@ -1036,6 +1042,16 @@ pub fn main(init: std.process.Init) !void {
                     applied_bitrate = want_br;
                     last_br_reconfig_us = now_br;
                 }
+            }
+        }
+
+        // Under extreme shared Wi-Fi congestion (OWD > 75ms even at <= 1.6 Mbps), gently cap video cadence
+        // to ~30 fps to cut airtime PPS in half so router queues drain instead of ballooning to 200-300ms!
+        if (!want_idr and applied_bitrate <= 1_600_000 and shared.last_owd_us.load(.acquire) > 75_000) {
+            const since_tx = c.qr_win_now_us() -| last_video_tx_us;
+            if (since_tx < 33_000) {
+                c.qr_win_sleep_us(@intCast(@min(@as(u64, 8_000), 33_000 - since_tx)));
+                continue;
             }
         }
 
@@ -1190,6 +1206,8 @@ pub fn main(init: std.process.Init) !void {
 
         const is_ull = shared.low_latency.load(.acquire);
         const cur_owd = shared.last_owd_us.load(.acquire);
+        const cur_loss = shared.last_loss_permille.load(.acquire);
+        const bloat_shed = (cur_owd > 35_000 and cur_loss == 0);
         // Only engage 50%-loss Storm IDR when OWD is NOT bloated (<45ms) and IDR is compact (<=48 shards):
         // dumping 2x parity into an already-congested 200-300ms Wi-Fi queue worsens bufferbloat!
         const storm_idr = frame.is_idr and
@@ -1206,10 +1224,12 @@ pub fn main(init: std.process.Init) !void {
         const normal_blocks = (total_data_pkts + proto.fec.MAX_DATA_SHARDS - 1) / proto.fec.MAX_DATA_SHARDS;
         const num_blocks = if (storm_idr) @max(normal_blocks, storm_blocks) else normal_blocks;
         const raw_fec = shared.desired_fec_permille.load(.acquire);
-        const base_fec_permille = if (is_ull and cur_owd <= 45_000) @max(raw_fec, @as(u16, 250)) else raw_fec;
-        // Protect recovery IDRs with extra parity so a burst drop never forces a 2nd IDR freeze!
+        const base_fec_permille = if (bloat_shed) @as(u16, 0) else if (is_ull) @max(raw_fec, @as(u16, 250)) else raw_fec;
+        // Protect recovery IDRs with extra parity; when bloated with 0% loss, skip P-frame FEC entirely (-35% PPS!)
         const fec_permille: u16 = if (storm_idr)
             1000
+        else if (frame.is_idr and bloat_shed)
+            150
         else if (frame.is_idr and base_fec_permille > 0)
             @min(@as(u16, 350), base_fec_permille + base_fec_permille / 2)
         else
@@ -1250,7 +1270,7 @@ pub fn main(init: std.process.Init) !void {
             const min_parity: usize = if (storm_idr)
                 @min(proto.fec.MAX_PARITY_SHARDS, data_pkts)
             else if (frame.is_idr)
-                (if (is_ull) 5 else 4)
+                (if (bloat_shed) 2 else if (is_ull) 5 else 4)
             else
                 (if (is_ull) 3 else 2);
             const parity_pkts: usize = if (use_fec)
@@ -1342,6 +1362,7 @@ pub fn main(init: std.process.Init) !void {
             global_shard_idx += data_pkts;
         }
         const pace_us = c.qr_win_now_us() -| pace_t0;
+        last_video_tx_us = c.qr_win_now_us();
         stat_frames += 1;
         stat_enc_sum_us += frame.encode_us;
         if (frame.encode_us > stat_enc_max_us) stat_enc_max_us = frame.encode_us;

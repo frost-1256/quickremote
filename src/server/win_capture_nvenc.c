@@ -368,7 +368,7 @@ static void apply_rc_params(NV_ENC_RC_PARAMS *rc, uint32_t bitrate_bps, uint32_t
     // Tighter VBV at low bitrates so congestion cuts drain Wi-Fi router queues immediately
     uint32_t vbv_frames_num = (bitrate_bps <= 6000000u) ? 3u : 5u; // 1.5 frames <=6Mbps, 2.5 frames >6Mbps
     uint32_t vbv_sz = (uint32_t)(((uint64_t)bitrate_bps * vbv_frames_num) / ((uint64_t)fps_safe * 2u));
-    if (vbv_sz < 100000u) vbv_sz = 100000u;
+    if (vbv_sz < 40000u) vbv_sz = 40000u;
 
     rc->rateControlMode = NV_ENC_PARAMS_RC_VBR;
     rc->averageBitRate  = bitrate_bps;
