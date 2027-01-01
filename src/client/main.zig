@@ -295,7 +295,7 @@ const InputSender = struct {
     /// (20-24 ms of continuous loss) with ZERO lost camera movement and ZERO double-delta stutter!
     rel_history: [6]proto.wire.InputEvent = undefined,
     rel_history_len: usize = 0,
-    last_rel_us: u64 = 0,
+    rel_times: [6]u64 = undefined,
     history: [4]proto.wire.InputEvent = undefined,
     history_len: usize = 0,
 
@@ -348,17 +348,17 @@ const InputSender = struct {
             var rel_bundle: [6]proto.wire.InputEvent = undefined;
             var payload: []const u8 = std.mem.asBytes(&ie);
             if (kind == .mouse_rel) {
-                if (now -| self.last_rel_us > 60_000) {
-                    self.rel_history_len = 0;
+                const skip = proto.input.expiredRelative(self.rel_times[0..self.rel_history_len], now);
+                if (skip != 0) {
+                    self.rel_history_len -= skip;
+                    for (0..self.rel_history_len) |i| {
+                        self.rel_history[i] = self.rel_history[i + skip];
+                        self.rel_times[i] = self.rel_times[i + skip];
+                    }
                 }
-                if (self.rel_history_len < 6) {
-                    self.rel_history[self.rel_history_len] = ie;
-                    self.rel_history_len += 1;
-                } else {
-                    inline for (0..5) |k| self.rel_history[k] = self.rel_history[k + 1];
-                    self.rel_history[5] = ie;
-                }
-                self.last_rel_us = now;
+                self.rel_times[self.rel_history_len] = now;
+                self.rel_history[self.rel_history_len] = ie;
+                self.rel_history_len += 1;
                 for (0..self.rel_history_len) |i| rel_bundle[i] = self.rel_history[i];
                 payload = std.mem.sliceAsBytes(rel_bundle[0..self.rel_history_len]);
             }
@@ -401,15 +401,15 @@ fn sendFeedback(
     last_good_fid: u32,
     nack_fid: u32,
     owd_us: i32,
-    loss_permille: u16,
+    loss: FecFrameAssembler.Loss,
     echo_ts: u32,
 ) void {
     const fb: proto.wire.FeedbackPayload = .{
         .last_good_frame_id = last_good_fid,
         .nack_frame_id = nack_fid,
         .queuing_delay_us = owd_us,
-        .loss_permille = loss_permille,
-        .max_burst_loss = if (nack_fid != 0) 2 else 0,
+        .loss_permille = loss.permille(),
+        .max_burst_loss = loss.burst,
         .last_good_ltr_slot = 0,
         .echo_send_ts_us = echo_ts,
         .echo_hold_us = 0,
@@ -999,7 +999,7 @@ pub fn main(init: std.process.Init) !void {
         }
         if (incomplete_fid != null) {
             const st_dl = assembler.stallInfo();
-            const stall_limit_us: u64 = if (st_dl.has_ready_successor) 85_000 else 180_000;
+            const stall_limit_us: u64 = owd.stallLimit(st_dl.has_ready_successor);
             deadline = @min(deadline, incomplete_since_us + stall_limit_us);
         }
         if (wl) |p| {
@@ -1070,7 +1070,8 @@ pub fn main(init: std.process.Init) !void {
             }
         }
 
-        // 2. Give audio priority, then yield to input after a completed picture.
+        // 2. Give audio priority. Decode every reference in the bounded drain,
+        // replacing latest_df until the batch ends or GPU work backs up.
         if (r_udp or live.batch_pos < live.batch_count) {
             var latest_df: ?c.QrDecodedFrame = null;
             for (0..32 / c.QR_RX_BATCH) |_| {
@@ -1161,16 +1162,16 @@ pub fn main(init: std.process.Init) !void {
                         while (true) : (pr = assembler.popReady()) {
                             if (pr.dropped_prev_frame and !pr.flags.idr and now_us -| last_nack_us >= nack_cd_us) {
                                 last_nack_us = now_us;
-                                sendFeedback(udp_fd, &cipher, &tx_buf, last_good_fid, vh.frame_id | 1, last_owd_us, 50, last_server_ts_us);
-                                sendFeedback(udp_fd, &cipher, &tx_buf, last_good_fid, vh.frame_id | 1, last_owd_us, 50, last_server_ts_us);
+                                sendFeedback(udp_fd, &cipher, &tx_buf, last_good_fid, vh.frame_id | 1, owd.feedbackDelay(), assembler.loss, last_server_ts_us);
+                                sendFeedback(udp_fd, &cipher, &tx_buf, last_good_fid, vh.frame_id | 1, owd.feedbackDelay(), assembler.loss, last_server_ts_us);
                             }
                             const annexb = pr.frame orelse break;
                             if (!pr.flags.idr and (need_idr or pr.frame_id != last_good_fid +% 1)) {
                                 need_idr = true;
                                 if (now_us -| last_nack_us >= nack_cd_us) {
                                     last_nack_us = now_us;
-                                    sendFeedback(udp_fd, &cipher, &tx_buf, last_good_fid, pr.frame_id | 1, last_owd_us, 50, last_server_ts_us);
-                                    sendFeedback(udp_fd, &cipher, &tx_buf, last_good_fid, pr.frame_id | 1, last_owd_us, 50, last_server_ts_us);
+                                    sendFeedback(udp_fd, &cipher, &tx_buf, last_good_fid, pr.frame_id | 1, owd.feedbackDelay(), assembler.loss, last_server_ts_us);
+                                    sendFeedback(udp_fd, &cipher, &tx_buf, last_good_fid, pr.frame_id | 1, owd.feedbackDelay(), assembler.loss, last_server_ts_us);
                                 }
                                 continue;
                             }
@@ -1281,15 +1282,15 @@ pub fn main(init: std.process.Init) !void {
                                 need_idr = true;
                                 if (now_us -| last_nack_us >= 45_000) {
                                     last_nack_us = now_us;
-                                    sendFeedback(udp_fd, &cipher, &tx_buf, last_good_fid, pr.frame_id | 1, last_owd_us, 50, last_server_ts_us);
-                                    sendFeedback(udp_fd, &cipher, &tx_buf, last_good_fid, pr.frame_id | 1, last_owd_us, 50, last_server_ts_us);
+                                    sendFeedback(udp_fd, &cipher, &tx_buf, last_good_fid, pr.frame_id | 1, owd.feedbackDelay(), assembler.loss, last_server_ts_us);
+                                    sendFeedback(udp_fd, &cipher, &tx_buf, last_good_fid, pr.frame_id | 1, owd.feedbackDelay(), assembler.loss, last_server_ts_us);
                                 }
                             }
                         }
                     }
-                    if (latest_df != null or in_flight.count >= 2) break;
+                    if (in_flight.count >= 2) break;
                 }
-                if (latest_df != null or in_flight.count >= 2 or live.batch_count < c.QR_RX_BATCH) break;
+                if (in_flight.count >= 2 or live.batch_count < c.QR_RX_BATCH) break;
             }
             // Fast-path reap: if GPU already completed a queued frame during UDP drain, present newest immediately!
             if (latest_df == null and in_flight.count > 0) {
@@ -1366,7 +1367,7 @@ pub fn main(init: std.process.Init) !void {
                     incomplete_fid = ifid;
                     incomplete_since_us = now_us;
                 } else {
-                    const limit_us: u64 = if (st.has_ready_successor) 85_000 else 180_000;
+                    const limit_us: u64 = owd.stallLimit(st.has_ready_successor);
                     if (now_us -| incomplete_since_us >= limit_us) {
                         if (assembler.expireIncomplete()) |dropped_fid| {
                             need_idr = true;
@@ -1374,8 +1375,8 @@ pub fn main(init: std.process.Init) !void {
                             const nack_cd_us: u64 = if (cfg.ultra_low_latency) 30_000 else 45_000;
                             if (now_us -| last_nack_us >= nack_cd_us) {
                                 last_nack_us = now_us;
-                                sendFeedback(udp_fd, &cipher, &tx_buf, last_good_fid, dropped_fid | 1, last_owd_us, 50, last_server_ts_us);
-                                sendFeedback(udp_fd, &cipher, &tx_buf, last_good_fid, dropped_fid | 1, last_owd_us, 50, last_server_ts_us);
+                                sendFeedback(udp_fd, &cipher, &tx_buf, last_good_fid, dropped_fid | 1, owd.feedbackDelay(), assembler.loss, last_server_ts_us);
+                                sendFeedback(udp_fd, &cipher, &tx_buf, last_good_fid, dropped_fid | 1, owd.feedbackDelay(), assembler.loss, last_server_ts_us);
                             }
                         }
                     }
@@ -1394,7 +1395,8 @@ pub fn main(init: std.process.Init) !void {
                 last_nack_us = now_us;
                 sendControl(udp_fd, &cipher, &tx_buf, .force_idr, 0, 0);
             }
-            sendFeedback(udp_fd, &cipher, &tx_buf, last_good_fid, 0, last_owd_us, 0, last_server_ts_us);
+            sendFeedback(udp_fd, &cipher, &tx_buf, last_good_fid, 0, owd.feedbackDelay(), assembler.loss, last_server_ts_us);
+            assembler.loss = .{};
 
             if (wl) |p| {
                 const vis = c.qr_wl_hud_visible(p);

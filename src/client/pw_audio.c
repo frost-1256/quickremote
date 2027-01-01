@@ -16,7 +16,9 @@ _Static_assert(ATOMIC_INT_LOCK_FREE == 2, "RT audio requires lock-free counters"
 #define QR_PW_FRAME_SAMPLES 240  /* 5.0 ms @ 48 kHz */
 #define QR_PW_PCM16_BYTES   (QR_PW_FRAME_SAMPLES * QR_PW_CHANNELS * 2) /* 960 B */
 #define QR_PW_MAX_PKT       1024
-#define QR_JITTER_SLOTS     32   /* Power of 2 (160 ms ring) */
+#define QR_JITTER_SLOTS     64   /* 320 ms ring */
+#define QR_MAX_TARGET       52   /* 260 ms, including paired wake margin */
+#define QR_IDLE_TICKS       64
 #define QR_JITTER_MASK      (QR_JITTER_SLOTS - 1)
 #define QR_TARGET_FRAMES    3    /* covers 10 ms paired capture plus one lost packet */
 #define QR_INCOMING_SLOTS (2 * QR_JITTER_SLOTS) /* paired redundancy */
@@ -83,7 +85,7 @@ static void drain_incoming(QrPwAudio *a) {
         if (seq_diff(seq, a->newest_seq) > 0) {
             // Count playout ticks between new arrivals. Paired WASAPI wakes
             // give gap=2. Refresh the peak even when buffered PCM hid a stall.
-            unsigned peak = a->gap < 14 ? a->gap : 14;
+            unsigned peak = a->gap < QR_MAX_TARGET ? a->gap : QR_MAX_TARGET;
             if (!a->priming && peak > QR_TARGET_FRAMES && peak >= a->target) {
                 a->target = peak;
                 a->clean = 0;
@@ -120,7 +122,7 @@ static void decode_next_240(QrPwAudio *a, float *out) {
     if (!a->have_seq || (a->priming && span < (int)a->target) || span <= 0) {
         // Do not consume a sequence number on a late WASAPI pair. Hold the
         // decoder state until data arrives, even when the graph outputs silence.
-        if (a->have_seq && ++a->waiting >= 24) {
+        if (a->have_seq && ++a->waiting >= QR_IDLE_TICKS) {
             a->have_seq = false;
             a->target = QR_TARGET_FRAMES;
         }
@@ -135,7 +137,7 @@ static void decode_next_240(QrPwAudio *a, float *out) {
     // per clean second. A delayed burst already supplies the added cushion.
     if (!a->priming && a->waiting) {
         unsigned peak = QR_TARGET_FRAMES + a->waiting;
-        if (peak > 14) peak = 14;
+        if (peak > QR_MAX_TARGET) peak = QR_MAX_TARGET;
         if (peak > a->target) a->target = peak;
         a->clean = 0;
     } else if (++a->clean >= 200) {

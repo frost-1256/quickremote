@@ -53,6 +53,43 @@ pub const FecFrameAssembler = struct {
         }
     };
 
+    pub const Loss = struct {
+        expected: u32 = 0,
+        missing: u32 = 0,
+        burst: u8 = 0,
+
+        pub fn permille(self: Loss) u16 {
+            if (self.missing == 0) return 0;
+            return @intCast(@max(1, (@as(u64, self.missing) * 1000 + self.expected / 2) / self.expected));
+        }
+
+        // Only advertised data shards count. Late parity is optional and
+        // wholly unseen blocks have no observable shard count.
+        fn record(self: *Loss, b: *const BlockState) void {
+            self.expected +|= b.data_pkts;
+            if (b.received_data == b.data_pkts) return;
+            self.missing +|= b.data_pkts - b.received_data;
+            var run: u8 = 0;
+            for (b.present[0..b.data_pkts]) |seen| {
+                run = if (seen) 0 else run + 1;
+                self.burst = @max(self.burst, run);
+            }
+        }
+    };
+
+    fn retire(self: *FecFrameAssembler, slot: *FrameSlot) void {
+        for (slot.blocks[0..slot.num_blocks]) |*b| {
+            if (!b.done) self.loss.record(b);
+        }
+        slot.active = false;
+    }
+
+    pub fn shardLength(total: usize, index: usize, parity: usize) usize {
+        if (parity != 0) return SHARD_PAYLOAD_BYTES;
+        return @min(SHARD_PAYLOAD_BYTES, total - index * SHARD_PAYLOAD_BYTES);
+    }
+
+    loss: Loss = .{},
     slots: [NUM_SLOTS]FrameSlot = @splat(.{}),
     has_completed: bool = false,
     last_completed_fid: u32 = 0,
@@ -152,6 +189,7 @@ pub const FecFrameAssembler = struct {
             }
             self.dropped_frames += 1;
             res.dropped_prev_frame = true;
+            self.retire(&self.slots[oldest_si]);
             slot_idx = oldest_si;
         }
 
@@ -197,6 +235,7 @@ pub const FecFrameAssembler = struct {
             slot.recovered = true;
         }
 
+        self.loss.record(blk);
         blk.done = true;
         slot.blocks_done += 1;
         if (slot.blocks_done < slot.num_blocks) return res;
@@ -265,7 +304,7 @@ pub const FecFrameAssembler = struct {
         }
         const si = oldest_si orelse return null;
         const dropped_fid = self.slots[si].frame_id;
-        self.slots[si].active = false;
+        self.retire(&self.slots[si]);
         self.dropped_frames += 1;
         // Also clear non-IDR successors held behind this dropped predecessor since their
         // reference chain is now broken; the caller requests a fresh IDR immediately.
@@ -273,7 +312,7 @@ pub const FecFrameAssembler = struct {
             if (slot.active and !slot.completed and !slot.flags.idr and
                 @as(i32, @bitCast(slot.frame_id -% dropped_fid)) > 0)
             {
-                slot.active = false;
+                self.retire(slot);
             }
         }
         return dropped_fid;
@@ -323,7 +362,7 @@ pub const FecFrameAssembler = struct {
         self.has_completed = true;
         self.last_completed_fid = slot.frame_id;
         for (&self.slots) |*old| {
-            if (old.active and @as(i32, @bitCast(old.frame_id -% slot.frame_id)) < 0) old.active = false;
+            if (old.active and @as(i32, @bitCast(old.frame_id -% slot.frame_id)) < 0) self.retire(old);
         }
         res.frame_id = slot.frame_id;
         res.flags = slot.flags;
@@ -424,6 +463,8 @@ test "FecFrameAssembler multi-block RS-FEC recovery and out-of-order frame toler
     }
 
     try std.testing.expect(got_frame10 != null);
+    try std.testing.expectEqual(4, asm_inst.loss.missing);
+    try std.testing.expectEqual(1, asm_inst.loss.burst);
     try std.testing.expectEqualSlices(u8, big_bs, got_frame10.?);
     try std.testing.expectEqual(@as(u32, 0), asm_inst.dropped_frames);
 
@@ -534,4 +575,57 @@ test "static freeze stallInfo and expireIncomplete unblock stalled successor" {
     const r4 = a.pushShard(.{ .frame_id = 4, .pkt_idx = 0, .data_pkts = 1, .parity_pkts = 0, .frame_flags = .{ .idr = true }, .ltr_slot = 0, .slice_offset = 0 }, &p1);
     try std.testing.expect(r4.frame != null);
     try std.testing.expectEqual(@as(u32, 4), r4.frame_id);
+}
+
+test "one-byte unprotected tail and observed data loss" {
+    const A = FecFrameAssembler;
+    var a = try A.init(std.testing.allocator);
+    defer a.deinit(std.testing.allocator);
+    var raw: [1125]u8 = @splat(17);
+    std.mem.writeInt(u32, raw[0..4], 1121, .little);
+    var h: wire.VideoHeader = .{ .frame_id = 1, .pkt_idx = 0, .data_pkts = 2, .parity_pkts = 0, .frame_flags = .{}, .ltr_slot = 0, .slice_offset = 0 };
+    var header: [wire.VIDEO_HEADER_SIZE]u8 = undefined;
+    for (0..2) |i| {
+        h.pkt_idx = @intCast(i);
+        h.encode(&header);
+        const len = A.shardLength(raw.len, i, 0);
+        const r = a.pushShard(wire.VideoHeader.decode(&header), raw[i * 1124 ..][0..len]);
+        if (i == 1) try std.testing.expectEqualSlices(u8, raw[4..], r.frame.?);
+    }
+    try std.testing.expectEqual(1124, A.shardLength(raw.len, 1, 1));
+    h.frame_id = 2;
+    h.data_pkts = 4;
+    h.pkt_idx = 0;
+    _ = a.pushShard(h, raw[0..1124]);
+    _ = a.pushShard(h, raw[0..1124]);
+    _ = a.expireIncomplete();
+    try std.testing.expectEqual(500, a.loss.permille());
+    try std.testing.expectEqual(3, a.loss.burst);
+}
+
+test "FIFO catch-up decodes a 250 ms burst in order with one latest picture" {
+    var a = try FecFrameAssembler.init(std.testing.allocator);
+    defer a.deinit(std.testing.allocator);
+    var decoded: u32 = 0;
+    var latest: ?u8 = null;
+    for (1..16) |fid| {
+        const payload = [_]u8{ 4, 0, 0, 0, @intCast(fid), 0, 0, 0 };
+        var r = a.pushShard(.{
+            .frame_id = @intCast(fid),
+            .pkt_idx = 0,
+            .data_pkts = 1,
+            .parity_pkts = 0,
+            .frame_flags = .{ .idr = fid == 1 },
+            .ltr_slot = 0,
+            .slice_offset = 0,
+        }, &payload);
+        while (r.frame) |frame| : (r = a.popReady()) {
+            decoded += 1;
+            try std.testing.expectEqual(decoded, r.frame_id);
+            latest = frame[0];
+        }
+    }
+    try std.testing.expectEqual(15, decoded);
+    try std.testing.expectEqual(15, latest.?);
+    try std.testing.expectEqual(0, a.dropped_frames);
 }

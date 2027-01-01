@@ -1,5 +1,21 @@
 const std = @import("std");
 
+/// Retain six deduplicated deltas across brief aiming pauses without adding packets.
+pub fn expiredRelative(times: []const u64, now: u64) usize {
+    // Leave one slot for the new delta. Age each event independently so
+    // repeated short pauses cannot resurrect a much older movement.
+    var skip: usize = @intFromBool(times.len == 6);
+    while (skip < times.len and now -| times[skip] > 250_000) skip += 1;
+    return skip;
+}
+
+test "relative history spans pauses but bounds each delta" {
+    const times = [_]u64{ 0, 100_000, 200_000, 300_000, 301_000, 302_000 };
+    try std.testing.expectEqual(0, expiredRelative(times[0..1], 100_000));
+    try std.testing.expectEqual(1, expiredRelative(times[0..3], 300_000));
+    try std.testing.expectEqual(1, expiredRelative(&times, 303_000));
+    try std.testing.expectEqual(6, expiredRelative(&times, 553_000));
+}
 /// Relative deltas are additive. Accept reordered packets once within the
 /// window, but never replay a motion from before the latest mode transition.
 pub const MotionWindow = struct {

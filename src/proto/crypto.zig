@@ -571,6 +571,18 @@ test "Noise_IK 1-RTT handshake + AEGIS-256X2 packet seal/open + tamper rejection
         const iopen = try cl.openPacketInPlace(inplace_buf[0..ilen]);
         try std.testing.expectEqualStrings(payload, iopen.plaintext);
         try std.testing.expectEqual(@as(u32, 123456), iopen.header.send_ts_us);
+
+        // Exact short unprotected video tail, including the negotiated tag.
+        const A = @import("assembler.zig").FecFrameAssembler;
+        const tail = A.shardLength(1125, 1, 0);
+        const h: wire.VideoHeader = .{ .frame_id = 1, .pkt_idx = 1, .data_pkts = 2, .parity_pkts = 0, .frame_flags = .{}, .ltr_slot = 0, .slice_offset = 0 };
+        h.encode(inplace_buf[wire.COMMON_HEADER_SIZE..][0..wire.VIDEO_HEADER_SIZE]);
+        inplace_buf[wire.COMMON_HEADER_SIZE + wire.VIDEO_HEADER_SIZE] = 17;
+        const len = try s.sealPacketInPlace(&inplace_buf, .video, 0, 123457, wire.VIDEO_HEADER_SIZE + tail);
+        const tag: usize = if (mode == .plaintext_vpn) 0 else wire.AEAD_TAG_SIZE;
+        try std.testing.expectEqual(wire.COMMON_HEADER_SIZE + wire.VIDEO_HEADER_SIZE + 1 + tag, len);
+        const short = try cl.openPacketInPlace(inplace_buf[0..len]);
+        try std.testing.expectEqualSlices(u8, &.{17}, short.plaintext[wire.VIDEO_HEADER_SIZE..]);
     }
 }
 

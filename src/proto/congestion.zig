@@ -17,12 +17,38 @@ pub const OwdEstimator = struct {
     /// Smoothed queuing delay above sliding baseline (microseconds)
     queuing_delay_us: f64 = 0.0,
 
-    const WINDOW_US: u32 = 10_000_000; // 10 s per bucket (10-20 s baseline memory)
+    jitter_us: u32 = 0,
+    trend_us: i32 = 0,
+    rising: u8 = 0,
+    recent_start: u32 = 0,
+    low: i32 = 0,
+    high: i32 = 0,
+    prior_low: i32 = 0,
+    prior_high: i32 = 0,
+    recent_floor: i32 = 0,
+
+    // Filter only the controller signal. Keep raw EWMA for diagnostics and input.
+    pub fn feedbackDelay(self: *const OwdEstimator) i32 {
+        const q: i32 = @intFromFloat(self.queuing_delay_us);
+        if (self.jitter_us < 12_000 or (self.rising >= 4 and self.trend_us > 1000)) return q;
+        // Allow part of the measured spread above an unusually low sample.
+        // A stable raised floor still becomes fully visible as spread falls.
+        const allowance: i32 = @intCast(@min(40_000, self.jitter_us / 4));
+        return @min(q, @max(0, self.recent_floor - allowance));
+    }
+
+    pub fn stallLimit(self: *const OwdEstimator, successor: bool) u64 {
+        const base: u64 = if (successor) 85_000 else 180_000;
+        return @min(320_000, @max(base, @as(u64, self.jitter_us) + 35_000));
+    }
+
+    const WINDOW_US: u32 = 10_000_000; // 10 s per drift update
 
     pub fn onPacket(self: *OwdEstimator, send_ts_us: u32, recv_ts_us: u32) i32 {
         const raw_offset = recv_ts_us -% send_ts_us;
         if (!self.has_prev) {
             self.has_prev = true;
+            self.recent_start = send_ts_us;
             self.prev_send_ts_us = send_ts_us;
             self.prev_recv_ts_us = recv_ts_us;
             self.anchor_offset = raw_offset;
@@ -45,17 +71,16 @@ pub const OwdEstimator = struct {
         const rel: i32 = @bitCast(raw_offset -% self.anchor_offset);
         // Rebase only on extreme clock wrap / multi-second suspend (> 10s jump).
         if (rel < -10_000_000 or rel > 10_000_000 or ds < 0 or dr < 0) {
-            self.anchor_offset = raw_offset;
-            self.window_start_us = recv_ts_us;
-            self.min_curr = 0;
-            self.min_prev = std.math.maxInt(i32);
-            self.queuing_delay_us = 0.0;
-            return 0;
+            self.reset();
+            return self.onPacket(send_ts_us, recv_ts_us);
         }
 
         // Rotate sliding minimum bucket every 10 seconds to track clock drift cleanly.
         if (recv_ts_us -% self.window_start_us >= WINDOW_US) {
-            self.min_prev = self.min_curr;
+            // Permit upward drift of 100 ppm, without forgetting an entire
+            // standing queue when the last quiet bucket expires.
+            const drift: i32 = @intCast((recv_ts_us -% self.window_start_us) / 10_000);
+            self.min_prev = @min(self.min_curr, self.min_prev +| drift);
             self.min_curr = rel;
             self.window_start_us = recv_ts_us;
         } else if (rel < self.min_curr) {
@@ -64,6 +89,25 @@ pub const OwdEstimator = struct {
 
         const baseline = @min(self.min_prev, self.min_curr);
         const inst_q: f64 = @floatFromInt(@min(@as(i32, 1_000_000), @max(@as(i32, 0), rel - baseline)));
+
+        // Two short buckets capture a queue draining between feedback ticks.
+        // Use send time so a single delayed arrival cannot age out its own floor.
+        const elapsed = send_ts_us -% self.recent_start;
+        if (elapsed >= 300_000) {
+            self.prior_low = if (elapsed >= 600_000) rel else self.low;
+            self.prior_high = if (elapsed >= 600_000) rel else self.high;
+            self.low = rel;
+            self.high = rel;
+            self.recent_start = send_ts_us;
+        }
+        self.low = @min(self.low, rel);
+        self.high = @max(self.high, rel);
+        const bottom = @min(self.low, self.prior_low);
+        self.jitter_us = @intCast(@max(self.high, self.prior_high) - bottom);
+        self.recent_floor = @max(0, bottom - baseline);
+        const delta = dr - ds;
+        self.trend_us = @divTrunc(3 * self.trend_us + delta, 4);
+        self.rising = if (delta > 500) self.rising +| 1 else 0;
 
         // Fast rise / responsive drain EWMA (alpha = 0.5) so single-frame Wi-Fi jitter
         // is damped while standing bufferbloat NEVER decays away!
@@ -344,4 +388,33 @@ test "rapid duplicate ULL NACKs respect backoff cooldown instead of collapsing b
         try std.testing.expect(!dup.bitrate_changed);
         try std.testing.expectEqual(@as(u32, 6_750_000), dup.new_bitrate_bps);
     }
+}
+
+test "continuous 10-250 ms swings, growing and standing queues" {
+    var o: OwdEstimator = .{};
+    var bc: BitrateController = .{ .max_bitrate_bps = 20_000_000 };
+    try std.testing.expectEqual(85_000, o.stallLimit(true));
+    try std.testing.expectEqual(180_000, o.stallLimit(false));
+    var t: u32 = 0;
+    for (0..600) |i| {
+        // One stall followed by a FIFO burst. Arrival times never reverse.
+        const delay: u32 = @intCast(10_000 + (if (i % 6 == 0) 0 else (6 - i % 6) * 48_000));
+        _ = o.onPacket(t, t + delay);
+        _ = bc.onFeedback(o.feedbackDelay(), 0, 0, false);
+        t += 50_000;
+    }
+    try std.testing.expectEqual(20_000_000, bc.target_bitrate_bps);
+    try std.testing.expectEqual(275_000, o.stallLimit(true));
+    for (0..10) |i| {
+        _ = o.onPacket(t, t + 10_000 + @as(u32, @intCast(i)) * 10_000);
+        _ = bc.onFeedback(o.feedbackDelay(), 0, 0, false);
+        t += 50_000;
+    }
+    try std.testing.expect(bc.target_bitrate_bps < 20_000_000);
+    for (0..600) |_| {
+        _ = o.onPacket(t, t + 100_000);
+        t += 50_000;
+    }
+    try std.testing.expect(o.feedbackDelay() > 80_000);
+    try std.testing.expectEqual(85_000, o.stallLimit(true));
 }

@@ -533,7 +533,7 @@ fn rxInputThread(sh: *SharedSession) void {
                         if (has_nack and c.qr_win_now_us() -| last_nack_us < nack_dedup_us) continue;
                         // Keepalive reports during idle repeat the same video
                         // timestamp. They are not independent queue samples.
-                        if (!has_nack and last_feedback_echo == fb.echo_send_ts_us) continue;
+                        if (!has_nack and fb.loss_permille == 0 and last_feedback_echo == fb.echo_send_ts_us) continue;
                         last_feedback_echo = fb.echo_send_ts_us;
                         const act = bc.onFeedback(fb.queuing_delay_us, fb.loss_permille, fb.max_burst_loss, has_nack);
                         sh.last_owd_us.store(fb.queuing_delay_us, .release);
@@ -1329,15 +1329,23 @@ pub fn main(init: std.process.Init) !void {
                     data_ptrs[idx]
                 else
                     parity_ptrs[idx - data_pkts];
-                @memcpy(slot[proto.wire.COMMON_HEADER_SIZE + proto.wire.VIDEO_HEADER_SIZE .. proto.wire.COMMON_HEADER_SIZE + video_plain_len], src_slice);
+                const chunk_len = proto.assembler.FecFrameAssembler.shardLength(total_payload_len, global_shard_idx + idx, parity_pkts);
+                @memcpy(slot[proto.wire.COMMON_HEADER_SIZE + proto.wire.VIDEO_HEADER_SIZE ..][0..chunk_len], src_slice[0..chunk_len]);
 
-                _ = local_cipher.sealPacketInPlace(
+                const sealed_len = local_cipher.sealPacketInPlace(
                     slot,
                     .video,
                     0,
                     @truncate(c.qr_win_now_us()),
-                    video_plain_len,
+                    proto.wire.VIDEO_HEADER_SIZE + chunk_len,
                 ) catch continue;
+                if (chunk_len < SHARD_PAYLOAD_BYTES) {
+                    // USO batches require equal strides. Flush the full prefix first.
+                    if (uso_count != 0) _ = c.qr_udp_send_uso_batch(sock, &uso_buf, @intCast(video_wire_len), @intCast(uso_count), &local_peer);
+                    _ = c.qr_udp_send_to(sock, slot.ptr, @intCast(sealed_len), &local_peer);
+                    uso_count = 0;
+                    continue;
+                }
                 uso_count += 1;
 
                 const is_last = (bi + 1 == num_blocks and idx + 1 == block_total);

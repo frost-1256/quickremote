@@ -66,7 +66,7 @@ int main(void) {
     assert(a.next_seq == 2);
     decode_next_240(&a, output);
     assert(a.next_seq == 3);
-    for (int i = 0; i < 24; ++i) decode_next_240(&a, output);
+    for (int i = 0; i < QR_IDLE_TICKS; ++i) decode_next_240(&a, output);
     assert(!a.have_seq);
 
     // Full jitter ring. Gradual catch-up must preserve decoder history.
@@ -74,7 +74,7 @@ int main(void) {
         qr_audio_push_opus(&a, 500 + i, packets[i], len[i], i == 0);
     decode_next_240(&a, output);
     assert(a.next_seq == 502 && !a.pending_reset);
-    qr_audio_push_opus(&a, 532, packets[32], len[32], false);
+    qr_audio_push_opus(&a, 500 + QR_JITTER_SLOTS, packets[32], len[32], false);
     decode_next_240(&a, output);
     assert(a.next_seq == 503);
     for (int i = 0; i < 480; ++i) assert(isfinite(output[i]));
@@ -132,6 +132,37 @@ int main(void) {
     printf("Random drops %u/%u, 40ms stalls, peak target %ums, PLC %u, idle %u, max step %.6f\n",
            loss, sent, 5*peak, concealed, silent, step);
     assert(step < .04f && peak >= 8 && silent < 250 && concealed < 70);
+    // FIFO link alternating 10 and 250 ms OWD every 500 ms. The
+    // shorter path releases queued packets together, without reordering.
+    opus_encoder_ctl(enc, OPUS_RESET_STATE);
+    QrPwAudio swing = {0};
+    swing.opus = opus_decoder_create(48000, 2, &err);
+    unsigned next = 0, resets = 0, idle = 0;
+    peak = 0;
+    step = last[0] = last[1] = 0;
+    for (unsigned tick = 0; tick < 6000; ++tick) {
+        while (next + ((next / 100) % 2 ? 50 : 2) <= tick) {
+            for (int i = 0; i < 240; ++i)
+                input[2*i] = input[2*i+1] = .3 * sin((next * 240 + i) * (2*M_PI*440/48000));
+            int n = opus_encode_float(enc, input, 240, packets[0], 512);
+            assert(n > 0);
+            qr_audio_push_opus(&swing, next, packets[0], n, next == 0);
+            ++next;
+        }
+        bool active = swing.have_seq;
+        decode_next_240(&swing, output);
+        resets += active && !swing.have_seq;
+        idle += !swing.playing;
+        if (swing.target > peak) peak = swing.target;
+        for (int i = 0; i < 480; ++i) {
+            assert(isfinite(output[i]));
+            step = fmaxf(step, fabsf(output[i] - last[i%2]));
+            last[i%2] = output[i];
+        }
+    }
+    printf("10-250ms swing: resets %u, idle %u, peak %ums, max step %.6f\n", resets, idle, peak*5, step);
+    assert(!resets && idle < 65 && peak >= 48 && step < .04f);
+    opus_decoder_destroy(swing.opus);
     // The incoming SPSC queue must never overwrite an unread reset.
     for (unsigned i = 0; i <= QR_INCOMING_SLOTS; ++i)
         qr_audio_push_opus(&jitter, 7000+i, packets[0], len[0], i == 0);
