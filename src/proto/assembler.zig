@@ -223,6 +223,62 @@ pub const FecFrameAssembler = struct {
         return .{};
     }
 
+    pub const StallInfo = struct {
+        incomplete_fid: ?u32 = null,
+        has_ready_successor: bool = false,
+    };
+
+    /// Reports the oldest incomplete active frame (and whether a completed successor
+    /// is already waiting behind it) so the client can bound static-frame stalls.
+    pub fn stallInfo(self: *const FecFrameAssembler) StallInfo {
+        var oldest_fid: ?u32 = null;
+        for (&self.slots) |*slot| {
+            if (slot.active and !slot.completed and slot.blocks_done < slot.num_blocks) {
+                if (oldest_fid == null or @as(i32, @bitCast(slot.frame_id -% oldest_fid.?)) < 0) {
+                    oldest_fid = slot.frame_id;
+                }
+            }
+        }
+        const inc = oldest_fid orelse return .{};
+        var has_succ = false;
+        for (&self.slots) |*slot| {
+            if (slot.active and !slot.completed and slot.blocks_done == slot.num_blocks and
+                @as(i32, @bitCast(slot.frame_id -% inc)) > 0)
+            {
+                has_succ = true;
+                break;
+            }
+        }
+        return .{ .incomplete_fid = inc, .has_ready_successor = has_succ };
+    }
+
+    /// Evicts the oldest incomplete frame (and any P-frame successor waiting behind it)
+    /// once its reorder deadline expires, returning the dropped frame_id for NACK/IDR.
+    pub fn expireIncomplete(self: *FecFrameAssembler) ?u32 {
+        var oldest_si: ?usize = null;
+        for (&self.slots, 0..) |*slot, si| {
+            if (slot.active and !slot.completed and slot.blocks_done < slot.num_blocks) {
+                if (oldest_si == null or @as(i32, @bitCast(slot.frame_id -% self.slots[oldest_si.?].frame_id)) < 0) {
+                    oldest_si = si;
+                }
+            }
+        }
+        const si = oldest_si orelse return null;
+        const dropped_fid = self.slots[si].frame_id;
+        self.slots[si].active = false;
+        self.dropped_frames += 1;
+        // Also clear non-IDR successors held behind this dropped predecessor since their
+        // reference chain is now broken; the caller requests a fresh IDR immediately.
+        for (&self.slots) |*slot| {
+            if (slot.active and !slot.completed and !slot.flags.idr and
+                @as(i32, @bitCast(slot.frame_id -% dropped_fid)) > 0)
+            {
+                slot.active = false;
+            }
+        }
+        return dropped_fid;
+    }
+
     fn finish(self: *FecFrameAssembler, si: usize, initial: PushResult) PushResult {
         var res = initial;
         const slot = &self.slots[si];
@@ -445,4 +501,37 @@ test "maximum eight-block frame in reverse block order" {
     }
     try std.testing.expectEqual(@as(usize, len), got.?.len);
     for (0..n * k) |j| try std.testing.expectEqual(@as(u8, @truncate(j)), got.?[(j + 1) * bytes - 5]);
+}
+
+test "static freeze stallInfo and expireIncomplete unblock stalled successor" {
+    const alloc = std.testing.allocator;
+    var a = try FecFrameAssembler.init(alloc);
+    defer a.deinit(alloc);
+    var p1: [8]u8 = .{ 4, 0, 0, 0, 10, 20, 30, 40 };
+    const r1 = a.pushShard(.{ .frame_id = 1, .pkt_idx = 0, .data_pkts = 1, .parity_pkts = 0, .frame_flags = .{ .idr = true }, .ltr_slot = 0, .slice_offset = 0 }, &p1);
+    try std.testing.expect(r1.frame != null);
+
+    // Frame 2 arrives partially (1 of 2 data shards), then Frame 3 (P) arrives completely before static desktop
+    var p2: [FecFrameAssembler.SHARD_PAYLOAD_BYTES]u8 = @splat(0x22);
+    const r2 = a.pushShard(.{ .frame_id = 2, .pkt_idx = 0, .data_pkts = 2, .parity_pkts = 0, .frame_flags = .{}, .ltr_slot = 0, .slice_offset = 0 }, &p2);
+    try std.testing.expect(r2.frame == null);
+
+    var p3: [8]u8 = .{ 4, 0, 0, 0, 1, 2, 3, 4 };
+    const r3 = a.pushShard(.{ .frame_id = 3, .pkt_idx = 0, .data_pkts = 1, .parity_pkts = 0, .frame_flags = .{}, .ltr_slot = 0, .slice_offset = 0 }, &p3);
+    try std.testing.expect(r3.frame == null);
+    try std.testing.expect(!r3.dropped_prev_frame);
+
+    const st = a.stallInfo();
+    try std.testing.expectEqual(@as(?u32, 2), st.incomplete_fid);
+    try std.testing.expect(st.has_ready_successor);
+
+    const dropped = a.expireIncomplete();
+    try std.testing.expectEqual(@as(?u32, 2), dropped);
+    try std.testing.expectEqual(@as(?u32, null), a.stallInfo().incomplete_fid);
+    try std.testing.expectEqual(@as(u64, 1), a.dropped_frames);
+
+    // Recovery IDR frame 4 completes immediately
+    const r4 = a.pushShard(.{ .frame_id = 4, .pkt_idx = 0, .data_pkts = 1, .parity_pkts = 0, .frame_flags = .{ .idr = true }, .ltr_slot = 0, .slice_offset = 0 }, &p1);
+    try std.testing.expect(r4.frame != null);
+    try std.testing.expectEqual(@as(u32, 4), r4.frame_id);
 }

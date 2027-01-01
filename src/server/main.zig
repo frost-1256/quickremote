@@ -1192,17 +1192,16 @@ pub fn main(init: std.process.Init) !void {
             0);
         const burst = @min(@as(usize, 16), proto.congestion.burstSizeForMode(total_est_pkts, applied_bitrate, frame.is_idr, is_ull));
         const num_bursts = (total_est_pkts + burst - 1) / burst;
-        const base_pace_gap_us = proto.congestion.pacingGapUsForMode(applied_bitrate, burst * video_wire_len, if (num_bursts > 1) num_bursts - 1 else 0, frame.is_idr, is_ull);
-        // Under >90% CPU/GPU load, avoid compounding a slow encode (>4.5ms) with extra timer-sleep jitter
-        const pace_span_budget_us: u64 = if (frame.is_idr)
-            (if (is_ull) @as(u64, 3_500) else @as(u64, 6_000))
-        else if (frame.encode_us >= 4_500)
-            400
+        const pace_gap_us = proto.congestion.pacingGapUsForMode(applied_bitrate, burst * video_wire_len, if (num_bursts > 1) num_bursts - 1 else 0, frame.is_idr, is_ull);
+        // Never collapse pacing to 0 us on slow encodes or tail of IDRs: blasting an unpaced burst
+        // into Wi-Fi overflows the AP queue and triggers a multi-10ms IDR recovery freeze!
+        const pace_soft_budget_us: u64 = if (frame.is_idr)
+            (if (is_ull) @as(u64, 4_000) else @as(u64, 7_000))
         else if (is_ull)
             800
         else
             2_200;
-        const pace_gap_us: u32 = if (!frame.is_idr and frame.encode_us >= 6_000) 0 else base_pace_gap_us;
+        const pace_floor_gap_us: u32 = if (frame.is_idr) 250 else 150;
         var uso_count: usize = 0;
         var global_shard_idx: usize = 0;
         const pace_t0 = c.qr_win_now_us();
@@ -1282,14 +1281,20 @@ pub fn main(init: std.process.Init) !void {
 
                 const is_last = (bi + 1 == num_blocks and idx + 1 == block_total);
                 if (uso_count == burst or is_last) {
-                    _ = c.qr_udp_send_uso_batch(sock, &uso_buf, @intCast(video_wire_len), @intCast(uso_count), &local_peer);
+                    const sent_bytes = c.qr_udp_send_uso_batch(sock, &uso_buf, @intCast(video_wire_len), @intCast(uso_count), &local_peer);
+                    const expected_bytes: i32 = @intCast(video_wire_len * uso_count);
+                    if (sent_bytes < expected_bytes) {
+                        // Back off slightly on socket congestion instead of flooding further bursts
+                        c.qr_win_sleep_us(200);
+                    }
                     uso_count = 0;
                     if (!is_last and pace_gap_us > 0) {
                         const elapsed_pace = c.qr_win_now_us() -| pace_t0;
-                        if (elapsed_pace < pace_span_budget_us) {
-                            const rem = pace_span_budget_us - elapsed_pace;
-                            c.qr_win_sleep_us(@intCast(@min(@as(u64, pace_gap_us), rem)));
-                        }
+                        const gap = if (elapsed_pace < pace_soft_budget_us)
+                            pace_gap_us
+                        else
+                            @min(pace_gap_us, pace_floor_gap_us);
+                        if (gap > 0) c.qr_win_sleep_us(gap);
                     }
                 }
             }

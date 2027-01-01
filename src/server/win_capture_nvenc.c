@@ -1404,21 +1404,38 @@ int32_t qr_udp_send_uso_batch(QrUdpSocket *sock, const uint8_t *buf, uint32_t pk
                 sock->uso_supported = true;
                 fprintf(stderr, "[server] Windows USO (UDP_SEND_MSG_SIZE) active: 1-syscall segmented bursts!\n");
             }
-            return (int32_t)sent;
+            if (sent >= wbuf.len) return (int32_t)sent;
+            // Partial USO send: transmit any remaining complete segments via per-packet sendto
+            uint32_t done_pkts = sent / pkt_len;
+            int32_t total_partial = (int32_t)sent;
+            for (uint32_t i = done_pkts; i < pkt_count; i++) {
+                int r = sendto(sock->s, (const char *)(buf + (size_t)i * pkt_len), (int)pkt_len, 0, (struct sockaddr *)&to, sizeof(to));
+                if (r > 0) total_partial += r;
+            }
+            return total_partial;
         }
+        int werr = WSAGetLastError();
         if (!sock->uso_tried) {
             sock->uso_tried = true;
             sock->uso_supported = false;
-            fprintf(stderr, "[server] Windows USO unavailable on this interface (err=%d); using per-packet sendto\n", WSAGetLastError());
+            fprintf(stderr, "[server] Windows USO unavailable on this interface (err=%d); using per-packet sendto\n", werr);
+        } else if (werr == WSAEWOULDBLOCK) {
+            qr_win_sleep_us(50);
         }
     }
 
     int32_t total = 0;
+    uint32_t failed = 0;
     for (uint32_t i = 0; i < pkt_count; i++) {
         int r = sendto(sock->s, (const char *)(buf + (size_t)i * pkt_len), (int)pkt_len, 0, (struct sockaddr *)&to, sizeof(to));
+        if (r < 0 && WSAGetLastError() == WSAEWOULDBLOCK) {
+            qr_win_sleep_us(50);
+            r = sendto(sock->s, (const char *)(buf + (size_t)i * pkt_len), (int)pkt_len, 0, (struct sockaddr *)&to, sizeof(to));
+        }
         if (r > 0) total += r;
+        else failed++;
     }
-    return total;
+    return (failed == pkt_count) ? -1 : total;
 }
 
 bool qr_udp_parse_ipv4(const char *ipv4_str, uint16_t port, QrPeerAddr *out_peer) {

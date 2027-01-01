@@ -128,11 +128,13 @@ pub const BitrateController = struct {
         self.high_samples = if (queuing_delay_us > high_thresh) self.high_samples +| 1 else 0;
 
         if (has_nack or loss_permille >= 20) {
-            self.target_bitrate_bps = @max(self.min_bitrate_bps, old_br - old_br / 4);
-            self.ceiling_bps = @max(self.min_bitrate_bps, @as(u32, @intCast((@as(u64, old_br) * 86) / 100)));
-            self.has_ceiling = true;
-            self.hold_samples = 40; // hold ~2.0 s before probing again
-            self.backoff_cooldown = 8; // wait 400 ms for cut to drain queue
+            if (self.backoff_cooldown == 0) {
+                self.target_bitrate_bps = @max(self.min_bitrate_bps, old_br - old_br / 4);
+                self.ceiling_bps = @max(self.min_bitrate_bps, @as(u32, @intCast((@as(u64, old_br) * 86) / 100)));
+                self.has_ceiling = true;
+                self.hold_samples = 40; // hold ~2.0 s before probing again
+                self.backoff_cooldown = 8; // wait 400 ms so duplicate NACKs in one recovery never compound cuts!
+            }
             self.high_samples = 0;
             self.severe_samples = 0;
             self.clean_samples = 0;
@@ -316,4 +318,23 @@ test "Wi-Fi burst bounds and bitrate-aware pacing" {
     try std.testing.expect(gap >= 250 and gap <= 1_000);
     const ull_gap = pacingGapUsForMode(8_000_000, 8 * 1200, 1, false, true);
     try std.testing.expect(ull_gap >= 200 and ull_gap <= 300);
+}
+
+test "rapid duplicate ULL NACKs respect backoff cooldown instead of collapsing bitrate" {
+    var bc: BitrateController = .{
+        .min_bitrate_bps = 2_000_000,
+        .max_bitrate_bps = 9_000_000,
+        .target_bitrate_bps = 9_000_000,
+        .ceiling_bps = 9_000_000,
+        .low_latency = true,
+    };
+    const first = bc.onFeedback(0, 50, 2, true);
+    try std.testing.expect(first.bitrate_changed);
+    try std.testing.expectEqual(@as(u32, 6_750_000), first.new_bitrate_bps);
+    // 4 rapid duplicate NACKs within cooldown must NOT compound cuts down to ~2 Mbps
+    for (0..4) |_| {
+        const dup = bc.onFeedback(0, 50, 2, true);
+        try std.testing.expect(!dup.bitrate_changed);
+        try std.testing.expectEqual(@as(u32, 6_750_000), dup.new_bitrate_bps);
+    }
 }

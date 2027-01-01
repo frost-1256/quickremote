@@ -1414,22 +1414,33 @@ bool qr_wl_present_dmabuf(QrWlPresenter *p, const QrDecodedFrame *frame) {
         }
     }
 
-    cb->busy = true;
-    wl_surface_attach(p->surface, cb->buf, 0, 0);
-    wl_surface_damage_buffer(p->surface, 0, 0, (int32_t)frame->width, (int32_t)frame->height);
     if (p->explicit_sync && p->syncobj_surface && p->acq_timeline && cb->rel_timeline) {
         uint64_t acq_pt = ++p->acq_point;
-        if (frame->fence_fd >= 0 &&
-            drmSyncobjImportSyncFile(p->sync_drm_fd, p->tmp_syncobj, frame->fence_fd) == 0) {
-            (void)drmSyncobjTransfer(p->sync_drm_fd, p->acq_syncobj, acq_pt, p->tmp_syncobj, 0, 0);
+        if (frame->fence_fd >= 0) {
+            if (drmSyncobjImportSyncFile(p->sync_drm_fd, p->tmp_syncobj, frame->fence_fd) != 0 ||
+                drmSyncobjTransfer(p->sync_drm_fd, p->acq_syncobj, acq_pt, p->tmp_syncobj, 0, 0) != 0) {
+                // Fail-closed: never fake-signal an in-flight GPU buffer on fence import/transfer failure!
+                p->acq_point--;
+                return false;
+            }
         } else {
-            (void)drmSyncobjTimelineSignal(p->sync_drm_fd, &p->acq_syncobj, &acq_pt, 1);
+            if (drmSyncobjTimelineSignal(p->sync_drm_fd, &p->acq_syncobj, &acq_pt, 1) != 0) {
+                p->acq_point--;
+                return false;
+            }
         }
         uint64_t rel_pt = ++cb->rel_point;
+        cb->busy = true;
+        wl_surface_attach(p->surface, cb->buf, 0, 0);
+        wl_surface_damage_buffer(p->surface, 0, 0, (int32_t)frame->width, (int32_t)frame->height);
         wp_linux_drm_syncobj_surface_v1_set_acquire_point(
             p->syncobj_surface, p->acq_timeline, (uint32_t)(acq_pt >> 32), (uint32_t)(acq_pt & 0xFFFFFFFFu));
         wp_linux_drm_syncobj_surface_v1_set_release_point(
             p->syncobj_surface, cb->rel_timeline, (uint32_t)(rel_pt >> 32), (uint32_t)(rel_pt & 0xFFFFFFFFu));
+    } else {
+        cb->busy = true;
+        wl_surface_attach(p->surface, cb->buf, 0, 0);
+        wl_surface_damage_buffer(p->surface, 0, 0, (int32_t)frame->width, (int32_t)frame->height);
     }
     wl_surface_commit(p->surface);
     wl_display_flush(p->display);
@@ -1552,10 +1563,19 @@ int qr_posix_ppoll4_us(int udp_fd, int wl_fd, int usb_fd, int fence_fd, bool wan
     return ret;
 }
 
-bool qr_posix_fence_signaled(int fence_fd) {
-    if (fence_fd < 0) return true;
+// Returns: 1 = signaled cleanly, 0 = still pending, -1 = fence error (POLLERR/POLLNVAL/POLLHUP)
+int qr_posix_fence_poll_status(int fence_fd) {
+    if (fence_fd < 0) return 1;
     struct pollfd pfd = { .fd = fence_fd, .events = POLLIN, .revents = 0 };
-    return poll(&pfd, 1, 0) > 0;
+    int r = poll(&pfd, 1, 0);
+    if (r < 0) return (errno == EINTR) ? 0 : -1;
+    if (r == 0) return 0;
+    if (pfd.revents & (POLLERR | POLLNVAL | POLLHUP)) return -1;
+    return (pfd.revents & POLLIN) ? 1 : 0;
+}
+
+bool qr_posix_fence_signaled(int fence_fd) {
+    return qr_posix_fence_poll_status(fence_fd) == 1;
 }
 
 void qr_posix_close_fd(int fd) {
@@ -1573,6 +1593,17 @@ bool qr_posix_lock_memory(void) {
     // Fallback to MCL_CURRENT if RLIMIT_MEMLOCK rejects MCL_FUTURE.
     if (mlockall(MCL_CURRENT | MCL_FUTURE) == 0) return true;
     return mlockall(MCL_CURRENT) == 0;
+}
+
+bool qr_posix_lock_range(const void *addr, size_t len) {
+    if (!addr || len == 0) return false;
+    long ps = sysconf(_SC_PAGESIZE);
+    if (ps <= 0) ps = 4096;
+    uintptr_t start = (uintptr_t)addr & ~((uintptr_t)ps - 1u);
+    uintptr_t end   = ((uintptr_t)addr + len + (uintptr_t)ps - 1u) & ~((uintptr_t)ps - 1u);
+    if (end <= start) return false;
+    (void)madvise((void *)start, (size_t)(end - start), MADV_WILLNEED);
+    return mlock((const void *)start, (size_t)(end - start)) == 0;
 }
 
 void qr_posix_tune_realtime(void) {

@@ -444,6 +444,7 @@ const LiveIo = struct {
     audio: ?*c.QrPwAudio,
     stopped: bool = false,
     serviced: bool = false,
+    mouse_interval_us: u64 = 4_000,
 
     fn events(self: *LiveIo, now_us: u64) bool {
         const wl = self.wl;
@@ -510,9 +511,8 @@ const LiveIo = struct {
                 self.input_tx.send(self.udp_fd, self.cipher, self.tx_buf, ev);
             }
         }
-        // Smooth 250 Hz cadence (4 ms = 4.17 updates per 60 Hz frame, 0 us on first move after pause):
-        // eliminates Wi-Fi half-duplex TX clump jitter vs 1000 Hz flooding while staying silky smooth!
-        const mouse_interval_us: u64 = 4_000;
+        // Smooth 250 Hz (4 ms) standard / 500 Hz (2 ms) in --ull mode (0 us on first move after pause):
+        const mouse_interval_us: u64 = self.mouse_interval_us;
         if (now_us - self.last_mouse_tx_us >= mouse_interval_us) {
             if (self.pending_mouse) |pm| {
                 self.input_tx.send(self.udp_fd, self.cipher, self.tx_buf, pm);
@@ -820,16 +820,24 @@ pub fn main(init: std.process.Init) !void {
             self.count += 1;
         }
 
-        fn popSignaled(self: *@This()) ?InFlightItem {
-            if (self.count == 0) return null;
+        const PopResult = union(enum) {
+            pending,
+            ready: InFlightItem,
+            failed,
+        };
+
+        fn popSignaled(self: *@This()) PopResult {
+            if (self.count == 0) return .pending;
             const fd = self.items[self.head].frame.fence_fd;
-            if (!c.qr_posix_fence_signaled(fd)) return null;
+            const st = c.qr_posix_fence_poll_status(fd);
+            if (st == 0) return .pending;
             var item = self.items[self.head];
             c.qr_posix_close_fd(item.frame.fence_fd);
             item.frame.fence_fd = -1;
             self.head = (self.head + 1) % 4;
             self.count -= 1;
-            return item;
+            // Fail-closed: discard errored fence without committing corrupt pixels!
+            return if (st > 0) .{ .ready = item } else .failed;
         }
 
         fn clear(self: *@This()) void {
@@ -844,6 +852,11 @@ pub fn main(init: std.process.Init) !void {
     if (cfg.gpu_boost) _ = c.qr_posix_gpu_boost_enable();
     defer if (cfg.gpu_boost) c.qr_posix_gpu_boost_restore();
 
+    // Tune scheduler and try mlockall BEFORE VA-API allocates large GPU mappings (prevents 8 MiB RLIMIT_MEMLOCK ENOMEM)
+    c.qr_posix_tune_realtime();
+    if (cfg.busy_poll) c.qr_posix_udp_set_busy_poll(udp_fd, 50);
+    const all_locked = c.qr_posix_lock_memory();
+
     const eff_vpp = cfg.use_vpp and !cfg.ultra_low_latency;
     const dec = c.qr_dec_create(eff_vpp, cfg.vpp_w, cfg.vpp_h) orelse return error.DecoderInitFailed;
     defer c.qr_dec_destroy(dec);
@@ -853,9 +866,6 @@ pub fn main(init: std.process.Init) !void {
     c.qr_dec_set_async(dec, use_async);
     const use_fence_sync = !cfg.sync_decode and !use_async;
     c.qr_dec_set_fence_export(dec, use_fence_sync);
-    c.qr_posix_tune_realtime();
-    if (cfg.busy_poll) c.qr_posix_udp_set_busy_poll(udp_fd, 50);
-    _ = c.qr_posix_lock_memory();
 
     var audio: ?*c.QrPwAudio = null;
     if (cfg.audio and cfg.headless_frames == 0) {
@@ -901,7 +911,23 @@ pub fn main(init: std.process.Init) !void {
     var usb_io_buf: [4096]u8 = undefined;
     var usb_pkt_buf: [proto.usb_stream.UsbStream.MAX_WIRE_PAYLOAD]u8 = undefined;
 
-    var live: LiveIo = .{ .udp_fd = udp_fd, .cipher = &cipher, .tx_buf = &tx_buf, .wl = wl, .drm = drm, .dec = dec, .audio = audio };
+    var live: LiveIo = .{
+        .udp_fd = udp_fd,
+        .cipher = &cipher,
+        .tx_buf = &tx_buf,
+        .wl = wl,
+        .drm = drm,
+        .dec = dec,
+        .audio = audio,
+        .mouse_interval_us = if (cfg.ultra_low_latency) 2_000 else 4_000,
+    };
+    if (!all_locked) {
+        // Selectively pin hot crypto/RX/input/assembler buffers even under strict 8 MiB RLIMIT_MEMLOCK!
+        _ = c.qr_posix_lock_range(&tx_buf, tx_buf.len);
+        _ = c.qr_posix_lock_range(&rx_buf, rx_buf.len);
+        _ = c.qr_posix_lock_range(&live, @sizeOf(LiveIo));
+        _ = c.qr_posix_lock_range(&assembler, @sizeOf(FecFrameAssembler));
+    }
     if (wl != null) c.qr_dec_set_service(dec, LiveIo.duringDecode, &live);
     var sampled_fid: ?u32 = null;
     var owd: proto.congestion.OwdEstimator = .{};
@@ -915,6 +941,8 @@ pub fn main(init: std.process.Init) !void {
     var last_good_fid: u32 = 0;
     var last_nack_us: u64 = 0;
     var need_idr = true;
+    var incomplete_fid: ?u32 = null;
+    var incomplete_since_us: u64 = 0;
     var last_owd_us: i32 = 0;
     var last_server_ts_us: u32 = 0;
     var hud_last_us: u64 = t_stream_start;
@@ -957,7 +985,12 @@ pub fn main(init: std.process.Init) !void {
         const t_now0 = c.qr_posix_now_us();
         var deadline: u64 = if (live.batch_pos < live.batch_count) 0 else last_fb_us + 50_000;
         if (live.pending_rel_x != 0 or live.pending_rel_y != 0 or live.pending_mouse != null or live.pending_wheel_x != 0 or live.pending_wheel_y != 0) {
-            deadline = @min(deadline, live.last_mouse_tx_us + 4_000); // Smooth 250 Hz while moving (0 us first edge)
+            deadline = @min(deadline, live.last_mouse_tx_us + live.mouse_interval_us);
+        }
+        if (incomplete_fid != null) {
+            const st_dl = assembler.stallInfo();
+            const stall_limit_us: u64 = if (st_dl.has_ready_successor) 35_000 else 90_000;
+            deadline = @min(deadline, incomplete_since_us + stall_limit_us);
         }
         if (wl) |p| {
             const rep_dl = c.qr_wl_next_repeat_us(p, t_now0);
@@ -983,37 +1016,46 @@ pub fn main(init: std.process.Init) !void {
             if (wl) |p| {
                 if (!c.qr_wl_dispatch_pending(p, r_wl)) break;
                 c.qr_wl_tick_repeat(p, now_us);
-                if (pending_frame) |df| {
-                    if (@as(u32, @popCount(c.qr_wl_busy_slots(p))) + 3 < c.qr_dec_pool_size(dec)) {
-                        _ = c.qr_wl_present_dmabuf(p, &df);
-                        c.qr_posix_close_fd(df.fence_fd);
-                        pending_frame = null;
-                    }
-                }
             } else if (drm) |d| {
                 if (r_wl and !c.qr_drm_dispatch_input(d)) break;
             }
             if (!live.events(now_us)) return;
         }
 
-        // 1.5. Reap GPU-completed frames whose DMA-BUF sync_file fence just signaled (0 ms CPU stall!)
-        if (r_fence or in_flight.count > 0) {
+        // 1.5. Reap GPU-completed frames FIRST, then present ONLY the single newest ready frame
+        // (prevents an older pending_frame from committing ahead of a newer GPU-completed frame!).
+        {
             var ready_df: ?c.QrDecodedFrame = null;
-            while (in_flight.popSignaled()) |item| {
-                const gpu_wait = now_us -| item.submit_us;
-                total_dec_us += gpu_wait;
-                total_sync_us += gpu_wait;
-                ready_df = item.frame;
+            if (r_fence or in_flight.count > 0) {
+                while (true) {
+                    switch (in_flight.popSignaled()) {
+                        .pending => break,
+                        .failed => continue,
+                        .ready => |item| {
+                            const gpu_wait = now_us -| item.submit_us;
+                            total_dec_us += gpu_wait;
+                            total_sync_us += gpu_wait;
+                            ready_df = item.frame;
+                        },
+                    }
+                }
             }
             if (ready_df) |df| {
+                if (pending_frame) |old_pf| c.qr_posix_close_fd(old_pf.fence_fd);
+                pending_frame = df;
+            }
+            if (pending_frame) |df| {
                 if (wl) |p| {
                     const busy_wl = c.qr_wl_busy_slots(p);
                     if (@as(u32, @popCount(busy_wl)) + 3 < c.qr_dec_pool_size(dec)) {
                         _ = c.qr_wl_present_dmabuf(p, &df);
+                        c.qr_posix_close_fd(df.fence_fd);
                         pending_frame = null;
-                    } else pending_frame = df;
+                    }
                 } else if (drm) |d| {
                     _ = c.qr_drm_present_dmabuf(d, &df);
+                    c.qr_posix_close_fd(df.fence_fd);
+                    pending_frame = null;
                 }
             }
         }
@@ -1122,6 +1164,26 @@ pub fn main(init: std.process.Init) !void {
                             var df: c.QrDecodedFrame = undefined;
                             // A new SPS in an IDR may recreate the surface pool: flush stale in-flight fences first.
                             if (pr.flags.idr) in_flight.clear();
+                            // Pre-submit fence gate: reap or wait briefly BEFORE submitting a 4th GPU frame
+                            // so InFlightRing NEVER evicts an unsignaled fence or drops its busy slot bit!
+                            while (in_flight.count >= 3) {
+                                switch (in_flight.popSignaled()) {
+                                    .ready => |item| {
+                                        const gw = c.qr_posix_now_us() -| item.submit_us;
+                                        total_dec_us += gw;
+                                        total_sync_us += gw;
+                                        if (latest_df) |old_df| c.qr_posix_close_fd(old_df.fence_fd);
+                                        latest_df = item.frame;
+                                        continue;
+                                    },
+                                    .failed => continue,
+                                    .pending => {
+                                        var rf_gate = false;
+                                        _ = c.qr_posix_ppoll4_us(-1, -1, -1, in_flight.headFenceFd(), false, 4_000, null, null, null, &rf_gate);
+                                        if (!rf_gate) break;
+                                    },
+                                }
+                            }
                             const comp_busy = if (wl) |p| c.qr_wl_busy_slots(p) else if (drm) |d| c.qr_drm_busy_slots(d) else 0;
                             const busy = comp_busy | in_flight.busyMask();
                             // A new SPS may destroy the entire pool, even when
@@ -1150,11 +1212,15 @@ pub fn main(init: std.process.Init) !void {
                                     while (in_flight.headFenceFd() >= 0) {
                                         var rf = false;
                                         _ = c.qr_posix_ppoll4_us(-1, -1, -1, in_flight.headFenceFd(), false, 50_000, null, null, null, &rf);
-                                        if (in_flight.popSignaled()) |item| {
-                                            const gw = c.qr_posix_now_us() -| item.submit_us;
-                                            total_dec_us += gw;
-                                            total_sync_us += gw;
-                                        } else break;
+                                        switch (in_flight.popSignaled()) {
+                                            .ready => |item| {
+                                                const gw = c.qr_posix_now_us() -| item.submit_us;
+                                                total_dec_us += gw;
+                                                total_sync_us += gw;
+                                            },
+                                            .failed => {},
+                                            .pending => break,
+                                        }
                                     }
                                     const dur_s = @as(f64, @floatFromInt(c.qr_posix_now_us() - t_stream_start)) / 1_000_000.0;
                                     const avg_dec = @as(f64, @floatFromInt(total_dec_us)) / @as(f64, @floatFromInt(frames_decoded));
@@ -1183,11 +1249,17 @@ pub fn main(init: std.process.Init) !void {
             // Fast-path reap: if GPU already completed a queued frame during UDP drain, present newest immediately!
             if (latest_df == null and in_flight.count > 0) {
                 const t_reap = c.qr_posix_now_us();
-                while (in_flight.popSignaled()) |item| {
-                    const gpu_wait = t_reap -| item.submit_us;
-                    total_dec_us += gpu_wait;
-                    total_sync_us += gpu_wait;
-                    latest_df = item.frame;
+                while (true) {
+                    switch (in_flight.popSignaled()) {
+                        .pending => break,
+                        .failed => continue,
+                        .ready => |item| {
+                            const gpu_wait = t_reap -| item.submit_us;
+                            total_dec_us += gpu_wait;
+                            total_sync_us += gpu_wait;
+                            latest_df = item.frame;
+                        },
+                    }
                 }
             }
             if (latest_df) |df_in| {
@@ -1238,6 +1310,33 @@ pub fn main(init: std.process.Init) !void {
                     const wlen = cipher.sealPacket(&tx_buf, .usb_stream, 0, @truncate(now_us), usb_pkt_buf[0..plen]) catch break;
                     _ = c.qr_posix_udp_send(udp_fd, &tx_buf, @intCast(wlen));
                 }
+            }
+        }
+
+        // 2.6. Static-frame stall recovery: bound incomplete predecessor waits when video stops right after a loss!
+        {
+            const st = assembler.stallInfo();
+            if (st.incomplete_fid) |ifid| {
+                if (incomplete_fid != ifid) {
+                    incomplete_fid = ifid;
+                    incomplete_since_us = now_us;
+                } else {
+                    const limit_us: u64 = if (st.has_ready_successor) 35_000 else 90_000;
+                    if (now_us -| incomplete_since_us >= limit_us) {
+                        if (assembler.expireIncomplete()) |dropped_fid| {
+                            need_idr = true;
+                            incomplete_fid = null;
+                            const nack_cd_us: u64 = if (cfg.ultra_low_latency) 30_000 else 45_000;
+                            if (now_us -| last_nack_us >= nack_cd_us) {
+                                last_nack_us = now_us;
+                                sendFeedback(udp_fd, &cipher, &tx_buf, last_good_fid, dropped_fid | 1, last_owd_us, 50, last_server_ts_us);
+                                sendFeedback(udp_fd, &cipher, &tx_buf, last_good_fid, dropped_fid | 1, last_owd_us, 50, last_server_ts_us);
+                            }
+                        }
+                    }
+                }
+            } else {
+                incomplete_fid = null;
             }
         }
 

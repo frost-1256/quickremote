@@ -27,7 +27,7 @@ typedef struct {
     bool     valid;
     bool     reset;
     bool     is_pcm16;
-    uint8_t  data[QR_PW_MAX_PKT];
+    _Alignas(16) uint8_t data[QR_PW_MAX_PKT];
 } AudioSlot;
 
 struct QrPwAudio {
