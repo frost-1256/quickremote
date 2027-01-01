@@ -8,6 +8,9 @@
 #include <ksmedia.h>
 #include <avrt.h>
 #include <math.h>
+#ifdef __AVX2__
+#include <immintrin.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -327,6 +330,50 @@ static void ingest_wasapi_frames(QrWinAudio *a, const uint8_t *data, uint32_t nu
     }
 }
 
+static inline bool frame_audible(const float *frame) {
+    const int count = QR_AUDIO_FRAME_SAMPLES * QR_AUDIO_CHANNELS;
+#ifdef __AVX2__
+    _Static_assert((QR_AUDIO_FRAME_SAMPLES * QR_AUDIO_CHANNELS) % 8 == 0, "whole AVX vectors");
+    const __m256 sign = _mm256_set1_ps(-0.0f);
+    const __m256 threshold = _mm256_set1_ps(1e-5f);
+    for (int i = 0; i < count; i += 8) {
+        __m256 mag = _mm256_andnot_ps(sign, _mm256_loadu_ps(frame + i));
+        if (_mm256_movemask_ps(_mm256_cmp_ps(mag, threshold, _CMP_GE_OQ))) return true;
+    }
+#else
+    for (int i = 0; i < count; ++i)
+        if (fabsf(frame[i]) >= 1e-5f) return true;
+#endif
+    return false;
+}
+
+static inline void pack_pcm(const float *frame, uint8_t *out_buf) {
+    const int count = QR_AUDIO_FRAME_SAMPLES * QR_AUDIO_CHANNELS;
+#ifdef __AVX2__
+    // cvtps_epi32 uses the same rounding mode as lrintf. Pack each
+    // eight-sample group in interleaved stereo order, with unaligned stores.
+    const __m256 lo = _mm256_set1_ps(-1.f), hi = _mm256_set1_ps(1.f);
+    for (int i = 0; i < count; i += 8) {
+        __m256 s = _mm256_loadu_ps(frame + i);
+        // MAXPS would otherwise turn an invalid sample into full-scale audio.
+        s = _mm256_and_ps(s, _mm256_cmp_ps(s, s, _CMP_ORD_Q));
+        s = _mm256_min_ps(_mm256_max_ps(s, lo), hi);
+        __m256i pcm = _mm256_cvtps_epi32(_mm256_mul_ps(s, _mm256_set1_ps(32767.f)));
+        __m128i packed = _mm_packs_epi32(_mm256_castsi256_si128(pcm), _mm256_extracti128_si256(pcm, 1));
+        _mm_storeu_si128((__m128i *)(out_buf + 2*i), packed);
+    }
+#else
+    for (int i = 0; i < count; ++i) {
+        float s = frame[i];
+        if (isnan(s)) s = 0.f;
+        else if (s > 1.f) s = 1.f;
+        else if (s < -1.f) s = -1.f;
+        int16_t sample = (int16_t)lrintf(s * 32767.f);
+        memcpy(out_buf + 2*i, &sample, sizeof(sample));
+    }
+#endif
+}
+
 int32_t qr_win_audio_poll_frame(
     QrWinAudio *a,
     bool        raw_pcm16,
@@ -395,11 +442,7 @@ int32_t qr_win_audio_poll_frame(
         a->fifo_head = (a->fifo_head + QR_AUDIO_FRAME_SAMPLES) % FIFO_CAP_FRAMES;
         a->fifo_count -= QR_AUDIO_FRAME_SAMPLES;
 
-        // A threshold comparison can stop at the first audible sample.
-        bool audible = false;
-        for (int i = 0; i < QR_AUDIO_FRAME_SAMPLES * 2; i++) {
-            if (fabsf(frame[i]) >= 1e-5f) { audible = true; break; }
-        }
+        const bool audible = frame_audible(frame);
         if (!audible) {
             if (a->silent_run < SILENCE_FRAMES_TO_DTX) {
                 a->silent_run++;
@@ -417,14 +460,7 @@ int32_t qr_win_audio_poll_frame(
         }
 
         if (raw_pcm16) {
-            // 0-ns codec latency, 0.0ms lookahead raw 48kHz stereo int16 PCM (960 B = 1 UDP packet!)
-            int16_t *dst = (int16_t *)out_buf;
-            for (int i = 0; i < QR_AUDIO_FRAME_SAMPLES * 2; i++) {
-                float s = frame[i];
-                if (s > 1.0f) s = 1.0f;
-                else if (s < -1.0f) s = -1.0f;
-                dst[i] = (int16_t)lrintf(s * 32767.0f);
-            }
+            pack_pcm(frame, out_buf);
             return QR_AUDIO_PCM16_BYTES;
         }
 

@@ -9,8 +9,15 @@ const fec = @import("fec.zig");
 pub const FecFrameAssembler = struct {
     pub const SHARD_PAYLOAD_BYTES: usize = 1124;
     pub const MAX_BLOCKS: usize = 8;
+    pub const MAX_STORM_SHARDS: usize = 48;
     pub const MAX_SHARDS_PER_BLOCK: usize = fec.MAX_TOTAL_SHARDS; // 96 + 16 = 112
     pub const NUM_SLOTS: usize = 2;
+
+    /// Recovery IDRs use smaller blocks so every data shard has parity.
+    pub fn blockCount(shards: usize, storm_idr: bool) usize {
+        const limit = if (storm_idr) fec.MAX_PARITY_SHARDS else fec.MAX_DATA_SHARDS;
+        return (shards + limit - 1) / limit;
+    }
 
     const BlockState = struct {
         data_pkts: u8 = 0,
@@ -331,14 +338,17 @@ pub const FecFrameAssembler = struct {
         const size: usize = std.mem.bytesToValue(u32, first[0..4]);
         const raw = size + 4;
         const shards = (raw + SHARD_PAYLOAD_BYTES - 1) / SHARD_PAYLOAD_BYTES;
-        var valid = size >= 4 and (shards + fec.MAX_DATA_SHARDS - 1) / fec.MAX_DATA_SHARDS == slot.num_blocks;
+        const normal = blockCount(shards, false) == slot.num_blocks;
+        const storm = !normal and slot.flags.idr and shards <= MAX_STORM_SHARDS and
+            blockCount(shards, true) == slot.num_blocks;
+        var valid = size >= 4 and (normal or storm);
         var remaining = shards;
         var offset: usize = 0;
         for (0..slot.num_blocks) |bi| {
             const blk = &slot.blocks[bi];
             const left = slot.num_blocks - bi;
             const expected = (remaining + left - 1) / left;
-            if (!valid or blk.data_pkts != expected or
+            if (!valid or blk.data_pkts != expected or (storm and blk.parity_pkts != expected) or
                 (blk.final_len != SHARD_PAYLOAD_BYTES and
                     (left != 1 or blk.final_len != (raw - 1) % SHARD_PAYLOAD_BYTES + 1)))
             {
@@ -628,4 +638,75 @@ test "FIFO catch-up decodes a 250 ms burst in order with one latest picture" {
     try std.testing.expectEqual(15, decoded);
     try std.testing.expectEqual(15, latest.?);
     try std.testing.expectEqual(0, a.dropped_frames);
+}
+
+test "compact recovery IDRs survive alternating 50 percent loss in every block" {
+    const alloc = std.testing.allocator;
+    var a = try FecFrameAssembler.init(alloc);
+    defer a.deinit(alloc);
+    const bytes = FecFrameAssembler.SHARD_PAYLOAD_BYTES;
+    const limit = fec.MAX_PARITY_SHARDS;
+    var data: [48][bytes]u8 = undefined;
+    var parity: [limit][bytes]u8 = undefined;
+    var src: [limit][]const u8 = undefined;
+    var dst: [limit][]u8 = undefined;
+    for (&dst, 0..) |*s, i| s.* = &parity[i];
+    var rng = std.Random.DefaultPrng.init(7282);
+    rng.random().bytes(std.mem.asBytes(&data));
+    var completed: usize = 0;
+    for (17..49) |n| {
+        const len: u32 = @intCast(n * bytes - 37);
+        @memcpy(data[0][0..4], std.mem.asBytes(&len));
+        const blocks = (n + limit - 1) / limit;
+        var start: usize = 0;
+        for (0..blocks) |bi| {
+            const left = blocks - bi;
+            const k = (n - start + left - 1) / left;
+            for (0..k) |i| src[i] = &data[start + i];
+            try fec.encodeParity(src[0..k], dst[0..k]);
+            for (0..k) |j| {
+                const idx = 2 * j + 1; // drop shard zero, including the length prefix
+                const r = a.pushShard(.{
+                    .frame_id = @intCast(n),
+                    .pkt_idx = @intCast(idx),
+                    .data_pkts = @intCast(k),
+                    .parity_pkts = @intCast(k),
+                    .frame_flags = .{ .idr = true },
+                    .ltr_slot = 0,
+                    .slice_offset = FecFrameAssembler.encodeBlockMeta(bi, blocks),
+                }, if (idx < k) src[idx] else dst[idx - k]);
+                if (r.frame) |frame| {
+                    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&data)[4..][0..len], frame);
+                    completed += 1;
+                }
+            }
+            start += k;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 32), completed);
+}
+
+test "compact blocks require an IDR with full parity in every block" {
+    const alloc = std.testing.allocator;
+    var a = try FecFrameAssembler.init(alloc);
+    defer a.deinit(alloc);
+    const bytes = FecFrameAssembler.SHARD_PAYLOAD_BYTES;
+    const len: u32 = 18 * bytes - 4;
+    var shard: [bytes]u8 = @splat(0);
+    @memcpy(shard[0..4], std.mem.asBytes(&len));
+    for (0..2) |case| {
+        for (0..18) |i| {
+            const r = a.pushShard(.{
+                .frame_id = @intCast(case + 1),
+                .pkt_idx = @intCast(i % 9),
+                .data_pkts = 9,
+                .parity_pkts = if (case == 1 and i >= 9) 8 else 9,
+                .frame_flags = .{ .idr = case == 1 },
+                .ltr_slot = 0,
+                .slice_offset = FecFrameAssembler.encodeBlockMeta(i / 9, 2),
+            }, &shard);
+            try std.testing.expect(r.frame == null);
+            if (i == 17) try std.testing.expect(r.dropped_prev_frame);
+        }
+    }
 }

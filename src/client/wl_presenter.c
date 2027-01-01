@@ -98,6 +98,7 @@ struct QrWlPresenter {
 
     struct wl_surface    *surface;
     struct wp_viewport   *viewport;
+    uint32_t viewport_src_w, viewport_src_h, viewport_dst_w, viewport_dst_h;
     struct xdg_surface   *xdg_surface;
     struct xdg_toplevel  *xdg_toplevel;
 
@@ -1397,7 +1398,15 @@ bool qr_wl_present_dmabuf(QrWlPresenter *p, const QrDecodedFrame *frame) {
         }
     }
 
-    if (p->viewport && p->win_w > 0 && p->win_h > 0) {
+    // Viewport state persists across wl_surface commits. Resend both
+    // requests on resize, including the transition back to native 1:1.
+    if (p->viewport && p->win_w > 0 && p->win_h > 0 &&
+        (frame->width != p->viewport_src_w || frame->height != p->viewport_src_h ||
+         p->win_w != p->viewport_dst_w || p->win_h != p->viewport_dst_h)) {
+        p->viewport_src_w = frame->width;
+        p->viewport_src_h = frame->height;
+        p->viewport_dst_w = p->win_w;
+        p->viewport_dst_h = p->win_h;
         if (frame->width == p->win_w && frame->height == p->win_h) {
             // Exact native 1:1 (e.g. --vpp 1920x1200 XRGB8888): unset viewport for optimal Niri Direct Scanout!
             wp_viewport_set_source(p->viewport, wl_fixed_from_int(-1), wl_fixed_from_int(-1), wl_fixed_from_int(-1), wl_fixed_from_int(-1));

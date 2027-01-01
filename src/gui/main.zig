@@ -437,8 +437,10 @@ const AppState = struct {
         s.toaster.push(.{ .status = .success, .title = "新しい X25519 鍵を生成しました", .duration = 3 });
     }
 
-    fn wakeUi(_: ?*anyopaque) callconv(.c) void {
-        // Waking GTK/nanoui main loop forces a fresh immediate-mode frame!
+    fn wakeUi(ctx: ?*anyopaque) callconv(.c) void {
+        // A GLib wake alone does not invalidate a static nanoui view.
+        const s: *AppState = @ptrCast(@alignCast(ctx.?));
+        if (s.window) |window| window.redraw();
     }
 
     fn triggerPing(s: *AppState) void {
@@ -468,7 +470,7 @@ const AppState = struct {
                 }) catch {
                     if (c.state.ping_gen.load(.acquire) == c.gen) {
                         c.state.ping_state.store(@intFromEnum(PingState.offline), .release);
-                        _ = nanoui.App.onMain(null, wakeUi);
+                        _ = nanoui.App.onMain(c.state, wakeUi);
                     }
                     return;
                 };
@@ -490,7 +492,7 @@ const AppState = struct {
                 } else {
                     c.state.ping_state.store(@intFromEnum(PingState.offline), .release);
                 }
-                _ = nanoui.App.onMain(null, wakeUi);
+                _ = nanoui.App.onMain(c.state, wakeUi);
             }
         }.run, .{ctx}) catch {
             s.gpa.destroy(ctx);
@@ -568,7 +570,7 @@ const AppState = struct {
                 wc.state.child_pid.store(0, .release);
                 wc.state.connected.store(false, .release);
                 if (code != 0) wc.state.pending_disconnect_toast.store(true, .release);
-                _ = nanoui.App.onMain(null, wakeUi);
+                _ = nanoui.App.onMain(wc.state, wakeUi);
             }
         }.waitFn, .{wctx}) catch {
             s.gpa.destroy(wctx);
@@ -776,9 +778,9 @@ const AppState = struct {
                     .size = .lg,
                     .pill = true,
                     .full_width = true,
-                    .loading = is_conn,
                 }).clicked) {
                     s.connectOrDisconnect();
+                    if (s.window) |window| window.redraw();
                 }
 
                 // Subtle single-line shortcut legend

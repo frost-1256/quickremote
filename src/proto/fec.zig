@@ -462,7 +462,7 @@ pub fn encodeParity(
 
 /// Reconstructs missing data shards in-place using any `k` available shards
 /// out of `k + p` total shards (data[0..k], parity[0..p]).
-/// Zero heap allocations (stack-resident small matrix inversion up to 48x48).
+/// Zero heap allocations. At most 16 parity equations of 96 coefficients.
 pub fn decodeMissing(
     k: usize,
     p: usize,
@@ -473,101 +473,61 @@ pub fn decodeMissing(
         return error.InvalidDimensions;
     }
 
-    // Check if any data shard is missing
-    var missing_data_count: usize = 0;
-    var single_missing_idx: usize = 0;
+    // Solve just the erased columns. Initially each row expresses a
+    // received parity shard as a linear combination of all data shards.
+    // At each pivot exchange one unknown data column with that parity
+    // shard. In characteristic two, subtraction and addition are both XOR.
+    var missing: [MAX_PARITY_SHARDS]u8 = undefined;
+    var m: usize = 0;
     for (0..k) |di| {
-        if (!present[di]) {
-            missing_data_count += 1;
-            single_missing_idx = di;
-        }
+        if (present[di]) continue;
+        if (m == p) return error.NotEnoughShards;
+        missing[m] = @intCast(di);
+        m += 1;
     }
-    if (missing_data_count == 0) return;
-
-    // Fast path: p == 1 pure XOR recovery
+    if (m == 0) return;
     if (p == 1) {
-        if (missing_data_count > 1 or !present[k]) return error.NotEnoughShards;
-        const dst = shards[single_missing_idx];
+        if (!present[k]) return error.NotEnoughShards;
+        const dst = shards[missing[0]];
         @memcpy(dst, shards[k]);
-        for (0..k) |di| {
-            if (di != single_missing_idx) xorSlice(dst, shards[di]);
-        }
+        for (0..k) |di| if (di != missing[0]) {
+            xorSlice(dst, shards[di]);
+        };
         return;
     }
 
-    // Collect exactly `k` present shard indices
-    var avail_idx: [MAX_DATA_SHARDS]usize = undefined;
-    var avail_count: usize = 0;
-    for (0..k + p) |idx| {
-        if (present[idx]) {
-            avail_idx[avail_count] = idx;
-            avail_count += 1;
-            if (avail_count == k) break;
+    var sources: [MAX_DATA_SHARDS][]const u8 = undefined;
+    for (0..k) |di| sources[di] = shards[di];
+    var rows: [MAX_PARITY_SHARDS][MAX_DATA_SHARDS]u8 = undefined;
+    var used: usize = 0;
+    for (0..p) |pi| {
+        if (!present[k + pi]) continue;
+        sources[missing[used]] = shards[k + pi];
+        for (0..k) |di| rows[used][di] = cauchyEntry(pi, di);
+        used += 1;
+        if (used == m) break;
+    }
+    if (used < m) return error.NotEnoughShards;
+
+    // Every square minor of the Cauchy matrix is nonsingular, including
+    // each leading minor of the selected rows and missing columns.
+    for (missing[0..m], 0..) |col, pivot| {
+        const row = rows[pivot][0..k];
+        if (row[col] == 0) return error.SingularMatrix;
+        const scale = gfInv(row[col]);
+        row[col] = 1;
+        for (row) |*coeff| coeff.* = gfMul(coeff.*, scale);
+        for (0..m) |r| {
+            if (r == pivot) continue;
+            const factor = rows[r][col];
+            rows[r][col] = 0;
+            mulAddSlice(rows[r][0..k], row, factor);
         }
     }
-    if (avail_count < k) return error.NotEnoughShards;
-
-    // Build k x k submatrix A (rows corresponding to available shards) and invert [A | I] -> [I | A^-1]
-    var mat: [MAX_DATA_SHARDS][MAX_DATA_SHARDS]u8 = undefined;
-    var inv: [MAX_DATA_SHARDS][MAX_DATA_SHARDS]u8 = undefined;
-
-    for (0..k) |row| {
-        const idx = avail_idx[row];
-        @memset(inv[row][0..k], 0);
-        inv[row][row] = 1;
-        if (idx < k) {
-            @memset(mat[row][0..k], 0);
-            mat[row][idx] = 1;
-        } else {
-            const pi = idx - k;
-            for (0..k) |col| {
-                mat[row][col] = cauchyEntry(pi, col);
-            }
-        }
-    }
-
-    // Gauss-Jordan elimination over GF(2^8)
-    for (0..k) |col| {
-        var pivot_row = col;
-        while (pivot_row < k and mat[pivot_row][col] == 0) : (pivot_row += 1) {}
-        if (pivot_row == k) return error.SingularMatrix;
-
-        if (pivot_row != col) {
-            for (0..k) |c| {
-                std.mem.swap(u8, &mat[col][c], &mat[pivot_row][c]);
-                std.mem.swap(u8, &inv[col][c], &inv[pivot_row][c]);
-            }
-        }
-
-        const pivot_inv = gfInv(mat[col][col]);
-        if (pivot_inv != 1) {
-            for (0..k) |c| {
-                mat[col][c] = gfMul(mat[col][c], pivot_inv);
-                inv[col][c] = gfMul(inv[col][c], pivot_inv);
-            }
-        }
-
-        for (0..k) |r| {
-            if (r == col) continue;
-            const factor = mat[r][col];
-            if (factor == 0) continue;
-            for (0..k) |c| {
-                mat[r][c] ^= gfMul(factor, mat[col][c]);
-                inv[r][c] ^= gfMul(factor, inv[col][c]);
-            }
-        }
-    }
-
-    // Reconstruct only the missing data shards using rows of `inv`
-    for (0..k) |di| {
-        if (present[di]) continue;
+    // All sources now refer to received shards, never a recovery destination.
+    for (missing[0..m], 0..) |di, r| {
         @memset(shards[di], 0);
-        for (0..k) |r| {
-            const coeff = inv[di][r];
-            if (coeff != 0) {
-                mulAddSlice(shards[di], shards[avail_idx[r]], coeff);
-            }
-        }
+        for (0..k) |j| mulAddSlice(shards[di], sources[j], rows[r][j]);
     }
 }
 
@@ -664,4 +624,43 @@ test "four-row groups and remainder match scalar parity" {
         for (src, 0..) |ds, d| check ^= gfMulScalarComptime(ds[j], cauchyEntry(r, d));
         try std.testing.expectEqual(check, b);
     };
+}
+
+test "recover arbitrary data and parity erasures through the full 96+16 limit" {
+    const n = 137; // exercise vector and scalar tails
+    var original: [MAX_DATA_SHARDS][n]u8 = undefined;
+    var work: [MAX_TOTAL_SHARDS][n]u8 = undefined;
+    var src: [MAX_DATA_SHARDS][]const u8 = undefined;
+    var shards: [MAX_TOTAL_SHARDS][]u8 = undefined;
+    var rng = std.Random.DefaultPrng.init(7281);
+    const random = rng.random();
+    for (&work, 0..) |*s, i| shards[i] = s;
+    for (&original, 0..) |*s, i| {
+        random.bytes(s);
+        src[i] = s;
+    }
+    for ([_]usize{ 1, 7, 16, 36, 63, 96 }) |k| {
+        for (1..MAX_PARITY_SHARDS + 1) |p| {
+            try encodeParity(src[0..k], shards[k..][0..p]);
+            for (1..@min(k, p) + 1) |lost| {
+                @memcpy(work[0..k], original[0..k]);
+                var present: [MAX_TOTAL_SHARDS]bool = @splat(true);
+                var order: [MAX_TOTAL_SHARDS]u8 = undefined;
+                for (0..k + p) |i| order[i] = @intCast(i);
+                random.shuffle(u8, order[0..k]);
+                random.shuffle(u8, order[k..][0..p]);
+                for (order[0..lost]) |idx| {
+                    present[idx] = false;
+                    @memset(shards[idx], 0xAA);
+                }
+                for (order[k..][0 .. p - lost]) |idx| present[idx] = false;
+                const extra = order[k + p - 1];
+                present[extra] = false;
+                try std.testing.expectError(error.NotEnoughShards, decodeMissing(k, p, shards[0 .. k + p], present[0 .. k + p]));
+                present[extra] = true;
+                try decodeMissing(k, p, shards[0 .. k + p], present[0 .. k + p]);
+                for (order[0..lost]) |idx| try std.testing.expectEqualSlices(u8, &original[idx], shards[idx]);
+            }
+        }
+    }
 }

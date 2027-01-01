@@ -153,3 +153,26 @@ Local Linux replay against `edece8b`. No live host or device measurements.
 - A one-byte unprotected tail uses 1 instead of 1,124 payload bytes, saving 1,123 bytes. In-place encrypted and plaintext round trips preserved exact lengths. Full shards still batch separately from the short datagram.
 - The device-free UBSan Opus test alternated 10 and 250 ms FIFO delay every 500 ms for 30 s. Resets fell from 30 to zero, idle 5 ms blocks from 1,096 to 50, and maximum adjacent stereo-channel step from 0.018523 to 0.018451. Peak target rose from 15 to 245 ms. The clean target stays 15 ms, with a 260 ms cap and 320 ms idle reset. All 2,000 isolated-loss PCM blocks matched. The 40 ms stall test retained 12 concealed and eight idle blocks.
 - Local verification passed all 27 Zig tests, ReleaseFast client and GUI builds, the ReleaseFast znver3 Windows server cross-build, and the standalone audio benchmark with `-fsanitize=undefined -fno-sanitize-recover=undefined`.
+
+## Round 7
+
+Local Linux comparison against `5bada3b`. Timings cover CPU work and local sockets. Windows execution, scanout and glass-to-glass latency remain unmeasured. Paths below are relative to `src/`.
+
+**Recovery fix.** The host split 17–48-shard recovery IDRs into two or three blocks, but the receiver required the normal single block even after successful recovery. Replaying every affected size with alternating 50% loss, including the length prefix, delivered **0/32 → 32/32 byte-exact frames**. Both ends now share block sizing. Compact layouts require an IDR, balanced blocks and one parity shard per data shard in each block. Tests reject compact P-frames and insufficient advertised parity (`server/main.zig:1214–1221`, `proto/assembler.zig:12–20,341–359,643–712`).
+
+**FEC.** Solving only erased columns cuts coefficient storage from 18,432 to 1,536 bytes. The clean path already bypasses recovery and borrows single-block storage (`proto/fec.zig:466–537,629`, `proto/assembler.zig:220–242,359–361`). Median of three CPU-pinned runs of 2,000 frames, 1,124-byte shards, in µs/frame follows.
+
+| Data + parity | No loss | One missing | All parity needed |
+|---|---:|---:|---:|
+| 16 + 4 | 0.316 → 0.290 | 1.179 → 0.559 | 2.381 → 1.473 |
+| 36 + 8 | 1.128 → 1.077 | 5.331 → 1.958 | 14.929 → 6.908 |
+| 96 + 16 | 3.667 → 3.472 | 27.550 → 5.596 | 135.203 → 38.453 |
+
+- **GUI** (`gui/main.zig:440–444,473,495,573,772–784`). The old connected GUI used 0.31 CPU seconds in 60 seconds. Its child waiter used zero ticks. Removing the permanent loading spinner restored Disconnect and reduced animation requests from 600 to zero in 600 forced nanoui test frames. An offline click reached the stub handler. Main-thread callbacks now redraw on state changes.
+- **Wayland** (`client/wl_presenter.c:1401–1424`). Caching viewport dimensions saved two requests per unchanged commit. Over 10,000 socketpair presents, traffic fell 92 → 52 bytes and median/p99 CPU-side time fell 667/888 → 505/664 ns. Scaled → native → scaled transitions each resent both settings.
+- **Host TX** (`server/main.zig:340,654,1289–1295,1330,1368–1375`). For a 40,000-byte P-frame with 20% parity and eight-packet bursts, video timestamp reads fall 44 → 6 and cleared bytes 2,248 → 460. The receiver samples first arrival per frame (`client/main.zig:1151–1155`). Staging matched byte-for-byte through two shards and around all eight block boundaries. Disconnected RX without active USB now schedules 10 instead of 40 timeout wakes/s and skips stale cursor queries. These are operation counts. Incoming UDP still wakes select immediately.
+- **Audio** (`server/win_audio_wasapi.c:333–376,445,463`). Extracted AVX2 routines on Lunar Lake scanned silent 5 ms frames in 160.76 → 23.10 ns and packed PCM16 in 406.39 → 48.92 ns. First-sample detection took 0.43 → 0.54 ns. All 2.4 million finite samples matched. NaNs map to silence. Client PCM already took 63/92 ns median/p99 over 20,000 blocks (`client/pw_audio.c:173–181`).
+
+The stock ReleaseFast benchmark measured K16/P4 encode at 1.07 → 1.07 µs and four-loss recovery at 2.35 → 1.48 µs. In-place AEGIS seal/open measured 291.1 → 292.0 ns. Plaintext's 0.11 ns in both builds reflects compiler elimination. Disassembly showed native GFNI/VAES, znver3 AVX2 shuffles and a branchless 12-byte video-header round trip (`proto/crypto.zig:141,244`, `proto/wire.zig:122`). Retained the Round 5 decoder path, authoritative cursor sampling and fresh release-fence checks before surface reuse (`client/va_hevc_dec.c:1598–1611`, `server/win_capture_nvenc.c:718–730`, `client/wl_presenter.c:1317–1326`).
+
+**Verification.** The full local test, benchmark, ReleaseFast client/GUI and znver3 Windows cross-build chain passed. ReleaseSafe passed 30/30 protocol tests. Baseline and x86-64-v3 each passed 5/5 FEC tests. Standalone UBSan audio passed with 2,000 exact isolated-loss blocks and zero resets across 10–250 ms swings. The Wayland input harness passed with the existing ignored-write warning in GPU boost restoration.

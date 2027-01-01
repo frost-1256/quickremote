@@ -335,7 +335,9 @@ fn rxInputThread(sh: *SharedSession) void {
         var batch: usize = 0;
         while (batch < 32) : (batch += 1) {
             var from: c.QrPeerAddr = undefined;
-            const timeout_ms: u32 = if (batch == 0) (if (usb_active) 2 else 25) else 0;
+            // select wakes immediately for a new handshake. Keep the active
+            // desktop and USB polling intervals unchanged.
+            const timeout_ms: u32 = if (batch != 0) 0 else if (usb_active) 2 else if (sh.has_client.load(.acquire)) 25 else 100;
             const n = c.qr_udp_recv_from(sh.sock, &rx_buf, rx_buf.len, timeout_ms, &from);
             if (n <= 0) break;
 
@@ -649,7 +651,7 @@ fn rxInputThread(sh: *SharedSession) void {
             c.qr_win_inject_mouse_abs(ma.x, ma.y);
         }
         // Immediately notify client of authoritative cursor pos & game rel-lock state (bypasses DXGI wait!)
-        if (has_rx_cipher) {
+        if (has_rx_cipher and sh.has_client.load(.acquire)) {
             const now_cursor = c.qr_win_now_us();
             const previous = cursor_lock.active;
             if (now_cursor -| last_lock_sample >= 4_000) {
@@ -1141,10 +1143,9 @@ pub fn main(init: std.process.Init) !void {
             continue;
         }
 
-        const now_us: u32 = @truncate(c.qr_win_now_us());
-
         // Priority Tier 0: Cursor position/visibility & chunked BGRA shape bypass pacing
         if (cur.pos_changed or cur.shape_changed) {
+            const now_us: u32 = @truncate(c.qr_win_now_us());
             const ch: proto.wire.CursorHeader = .{
                 .x = cur.x,
                 .y = cur.y,
@@ -1213,16 +1214,11 @@ pub fn main(init: std.process.Init) !void {
         const storm_idr = frame.is_idr and
             (shared.nack_streak.load(.acquire) >= 2) and
             (cur_owd < 45_000) and
-            (total_data_pkts <= 48);
+            (total_data_pkts <= proto.assembler.FecFrameAssembler.MAX_STORM_SHARDS);
         if (storm_idr) shared.nack_streak.store(0, .release);
         // Under severe packet-loss storms (consecutive NACKs), split recovery IDR into <=16-shard
         // blocks with up to 100% parity (k<=16, p=k -> survives 50% random/alternating UDP loss!).
-        const storm_blocks = @min(
-            proto.assembler.FecFrameAssembler.MAX_BLOCKS,
-            (total_data_pkts + proto.fec.MAX_PARITY_SHARDS - 1) / proto.fec.MAX_PARITY_SHARDS,
-        );
-        const normal_blocks = (total_data_pkts + proto.fec.MAX_DATA_SHARDS - 1) / proto.fec.MAX_DATA_SHARDS;
-        const num_blocks = if (storm_idr) @max(normal_blocks, storm_blocks) else normal_blocks;
+        const num_blocks = proto.assembler.FecFrameAssembler.blockCount(total_data_pkts, storm_idr);
         const raw_fec = shared.desired_fec_permille.load(.acquire);
         const base_fec_permille = if (bloat_shed) @as(u16, 0) else if (is_ull) @max(raw_fec, @as(u16, 250)) else raw_fec;
         // Protect recovery IDRs with extra parity; when bloated with 0% loss, skip P-frame FEC entirely (-35% PPS!)
@@ -1259,6 +1255,7 @@ pub fn main(init: std.process.Init) !void {
             2_200;
         const pace_floor_gap_us: u32 = if (frame.is_idr) 250 else 150;
         var uso_count: usize = 0;
+        var burst_ts_us: u32 = 0;
         var global_shard_idx: usize = 0;
         const pace_t0 = c.qr_win_now_us();
 
@@ -1287,18 +1284,14 @@ pub fn main(init: std.process.Init) !void {
                     continue;
                 }
                 var dst = &data_shards_mem[@intFromBool(g_idx != 0)];
-                @memset(dst, 0);
-                if (g_idx == 0) {
-                    @memcpy(dst[0..4], &len_bytes);
-                    const take = @min(SHARD_PAYLOAD_BYTES - 4, bs.len);
-                    @memcpy(dst[4 .. 4 + take], bs[0..take]);
-                } else {
-                    const bs_start = start - 4;
-                    if (bs_start < bs.len) {
-                        const take = @min(SHARD_PAYLOAD_BYTES, bs.len - bs_start);
-                        @memcpy(dst[0..take], bs[bs_start .. bs_start + take]);
-                    }
-                }
+                // Only the prefix and partial tail need staging. Zero
+                // padding participates in parity, including one-shard frames.
+                const prefix: usize = if (g_idx == 0) 4 else 0;
+                if (prefix != 0) @memcpy(dst[0..4], &len_bytes);
+                const bs_start = start -| 4;
+                const take = @min(SHARD_PAYLOAD_BYTES - prefix, bs.len - bs_start);
+                @memcpy(dst[prefix..][0..take], bs[bs_start..][0..take]);
+                @memset(dst[prefix + take ..], 0);
                 data_ptrs[di] = dst;
             }
             if (use_fec) {
@@ -1332,11 +1325,14 @@ pub fn main(init: std.process.Init) !void {
                 const chunk_len = proto.assembler.FecFrameAssembler.shardLength(total_payload_len, global_shard_idx + idx, parity_pkts);
                 @memcpy(slot[proto.wire.COMMON_HEADER_SIZE + proto.wire.VIDEO_HEADER_SIZE ..][0..chunk_len], src_slice[0..chunk_len]);
 
+                // A USO batch shares one send time. The client samples
+                // the first arrival per frame, including after shard loss.
+                if (uso_count == 0) burst_ts_us = @truncate(c.qr_win_now_us());
                 const sealed_len = local_cipher.sealPacketInPlace(
                     slot,
                     .video,
                     0,
-                    @truncate(c.qr_win_now_us()),
+                    burst_ts_us,
                     proto.wire.VIDEO_HEADER_SIZE + chunk_len,
                 ) catch continue;
                 if (chunk_len < SHARD_PAYLOAD_BYTES) {
@@ -1369,14 +1365,14 @@ pub fn main(init: std.process.Init) !void {
             }
             global_shard_idx += data_pkts;
         }
-        const pace_us = c.qr_win_now_us() -| pace_t0;
         last_video_tx_us = c.qr_win_now_us();
+        const pace_us = last_video_tx_us -| pace_t0;
         stat_frames += 1;
         stat_enc_sum_us += frame.encode_us;
         if (frame.encode_us > stat_enc_max_us) stat_enc_max_us = frame.encode_us;
         stat_pace_sum_us += pace_us;
         stat_bytes_sum += bs.len;
-        const stat_now = c.qr_win_now_us();
+        const stat_now = last_video_tx_us;
         if (stat_now -| stat_start_us >= 5_000_000 and stat_frames >= 30) {
             const dur_s = @as(f64, @floatFromInt(stat_now -| stat_start_us)) / 1_000_000.0;
             const fps_f = @as(f64, @floatFromInt(stat_frames)) / dur_s;
