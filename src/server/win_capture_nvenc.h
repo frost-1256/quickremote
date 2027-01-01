@@ -70,6 +70,9 @@ bool qr_engine_set_bitrate(QrServerEngine *eng, uint32_t new_bitrate_bps);
 // Dynamically switches NVENC chroma mode (4:4:4 Desktop <-> 4:2:0 Game) keeping DXGI alive
 bool qr_engine_set_chroma_444(QrServerEngine *eng, bool chroma_444);
 
+// Toggles strict CBR + 1.2-frame VBV (--ull) vs VBR to eliminate 3D camera-flick VBV bursts
+bool qr_engine_set_low_latency(QrServerEngine *eng, bool low_latency);
+
 // Triggers Windows Secure Attention Sequence (Ctrl+Alt+Del via sas.dll SendSAS)
 bool qr_win_send_sas(void);
 

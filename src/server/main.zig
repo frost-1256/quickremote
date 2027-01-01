@@ -966,6 +966,8 @@ pub fn main(init: std.process.Init) !void {
     var applied_bitrate: u32 = cfg.bitrate_bps;
     var last_br_reconfig_us: u64 = 0;
     var applied_chroma_444: bool = cfg.chroma_444;
+    var applied_low_latency: bool = false;
+    var last_sent_cur_vis: bool = true;
     var frame_id: u32 = 0;
     var refine_remaining: u8 = 0;
     var stat_start_us: u64 = c.qr_win_now_us();
@@ -1021,25 +1023,40 @@ pub fn main(init: std.process.Init) !void {
             local_peer = shared.loadPeer();
         }
 
-        // Apply dynamic 4:4:4 <-> 4:2:0 chroma switch requested by client hotkey (Ctrl+Alt+M)
+        // Apply dynamic 4:4:4 <-> 4:2:0 chroma & ULL CBR/VBR switches (avoid double NVENC reinit when both flip)
         var want_idr = shared.force_idr.swap(false, .acq_rel);
         const want_444 = shared.desired_chroma_444.load(.acquire);
+        const want_ull = shared.low_latency.load(.acquire);
         if (want_444 != applied_chroma_444) {
+            // Update RC mode before chroma reinit so NVENC initializes once with target RC + chroma!
+            if (want_ull != applied_low_latency) {
+                if (c.qr_engine_set_low_latency(eng, want_ull)) applied_low_latency = want_ull;
+            }
             if (c.qr_engine_set_chroma_444(eng, want_444)) {
                 applied_chroma_444 = want_444;
                 want_idr = true;
             }
+        } else if (want_ull != applied_low_latency) {
+            if (c.qr_engine_set_low_latency(eng, want_ull)) {
+                applied_low_latency = want_ull;
+                want_idr = true;
+            }
         }
 
-        // Apply dynamic OWD congestion control bitrate updates with hysteresis (>=10% delta & >=250ms drop / 600ms rise)
-        // Lower min threshold to 300 kbps so 2M -> 1.5M -> 1.0M emergency throttling engages immediately!
+        // Apply dynamic OWD congestion control bitrate updates:
+        // Fast downward reaction (250ms, >=10% or >=300kbps) to drain queues, calm upward probes
+        // (1500ms, >=15% or >=1.2Mbps) so nvEncReconfigureEncoder never stalls 3D camera panning!
         const want_br = shared.desired_bitrate_bps.load(.acquire);
         if (want_br != applied_bitrate) {
             const diff_br = if (want_br > applied_bitrate) want_br - applied_bitrate else applied_bitrate - want_br;
-            const threshold = @max(@as(u32, 300_000), applied_bitrate / 10);
-            const now_br = c.qr_win_now_us();
             const is_drop = want_br < applied_bitrate;
-            if (diff_br >= threshold and (now_br - last_br_reconfig_us >= (if (is_drop) @as(u64, 250_000) else @as(u64, 600_000)))) {
+            const threshold = if (is_drop)
+                @max(@as(u32, 300_000), applied_bitrate / 10)
+            else
+                @max(@as(u32, 1_200_000), (applied_bitrate * 3) / 20);
+            const min_interval_us: u64 = if (is_drop) 250_000 else 1_500_000;
+            const now_br = c.qr_win_now_us();
+            if (diff_br >= threshold and (now_br - last_br_reconfig_us >= min_interval_us)) {
                 if (c.qr_engine_set_bitrate(eng, want_br)) {
                     applied_bitrate = want_br;
                     last_br_reconfig_us = now_br;
@@ -1143,8 +1160,11 @@ pub fn main(init: std.process.Init) !void {
             continue;
         }
 
-        // Priority Tier 0: Cursor position/visibility & chunked BGRA shape bypass pacing
-        if (cur.pos_changed or cur.shape_changed) {
+        // Priority Tier 0: Cursor visibility & chunked BGRA shape bypass pacing.
+        // Skip pure position-only packets because the client tracks its 0ms HW cursor locally!
+        const cur_vis_changed = (cur.pos_changed and cur.visible != last_sent_cur_vis);
+        if (cur.shape_changed or cur_vis_changed) {
+            last_sent_cur_vis = cur.visible;
             const now_us: u32 = @truncate(c.qr_win_now_us());
             const ch: proto.wire.CursorHeader = .{
                 .x = cur.x,

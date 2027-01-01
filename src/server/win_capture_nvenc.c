@@ -56,6 +56,7 @@ struct QrServerEngine {
     uint32_t bitrate_bps;
     uint32_t num_slices;
     bool     chroma_444;
+    bool     low_latency;
     uint32_t frame_idx;
 
     // Fixed capacity for cursor shapes accepted by the wire protocol.
@@ -363,18 +364,32 @@ static void destroy_nvenc_session(QrServerEngine *eng) {
     eng->encoder = NULL;
 }
 
-static void apply_rc_params(NV_ENC_RC_PARAMS *rc, uint32_t bitrate_bps, uint32_t fps) {
+static void apply_rc_params(NV_ENC_RC_PARAMS *rc, uint32_t bitrate_bps, uint32_t fps, bool low_latency) {
     uint32_t fps_safe = fps > 0 ? fps : 60;
-    // Tighter VBV at low bitrates so congestion cuts drain Wi-Fi router queues immediately
-    uint32_t vbv_frames_num = (bitrate_bps <= 6000000u) ? 3u : 5u; // 1.5 frames <=6Mbps, 2.5 frames >6Mbps
-    uint32_t vbv_sz = (uint32_t)(((uint64_t)bitrate_bps * vbv_frames_num) / ((uint64_t)fps_safe * 2u));
-    if (vbv_sz < 40000u) vbv_sz = 40000u;
-
-    rc->rateControlMode = NV_ENC_PARAMS_RC_VBR;
-    rc->averageBitRate  = bitrate_bps;
-    rc->maxBitRate      = (bitrate_bps * 23u) / 20u; // Tight +15% peak cap so VBR cannot overshoot link
-    rc->vbvBufferSize   = vbv_sz;
-    rc->vbvInitialDelay = vbv_sz;
+    uint32_t vbv_sz;
+    if (low_latency) {
+        // Strict CBR + tight 1.2-frame VBV: eliminates 3x VBV credit bursts (35-45KB spikes)
+        // the instant you flick a 3D camera after standing still!
+        vbv_sz = (uint32_t)(((uint64_t)bitrate_bps * 6u) / ((uint64_t)fps_safe * 5u));
+        if (vbv_sz < 40000u) vbv_sz = 40000u;
+        rc->rateControlMode       = NV_ENC_PARAMS_RC_CBR;
+        rc->averageBitRate        = bitrate_bps;
+        rc->maxBitRate            = bitrate_bps;
+        rc->vbvBufferSize         = vbv_sz;
+        rc->vbvInitialDelay       = vbv_sz;
+        rc->lowDelayKeyFrameScale = 1;
+    } else {
+        // Tighter VBV at low bitrates so congestion cuts drain Wi-Fi router queues immediately
+        uint32_t vbv_frames_num = (bitrate_bps <= 6000000u) ? 3u : 4u; // 1.5 frames <=6Mbps, 2.0 frames >6Mbps
+        vbv_sz = (uint32_t)(((uint64_t)bitrate_bps * vbv_frames_num) / ((uint64_t)fps_safe * 2u));
+        if (vbv_sz < 40000u) vbv_sz = 40000u;
+        rc->rateControlMode       = NV_ENC_PARAMS_RC_VBR;
+        rc->averageBitRate        = bitrate_bps;
+        rc->maxBitRate            = (bitrate_bps * 23u) / 20u; // Tight +15% peak cap so VBR cannot overshoot link
+        rc->vbvBufferSize         = vbv_sz;
+        rc->vbvInitialDelay       = vbv_sz;
+        rc->lowDelayKeyFrameScale = 0;
+    }
 
     // Bitrate-adaptive maxQP: a fixed low maxQP=34 forces NVENC to ignore br=2-6Mbps and blast
     // 10-15Mbps on busy 3D games, causing 300ms Wi-Fi bufferbloat! Relax maxQP as bitrate drops
@@ -460,8 +475,8 @@ static bool init_nvenc(QrServerEngine *eng, const QrEncoderConfig *cfg) {
     eng->enc_cfg.gopLength   = NVENC_INFINITE_GOPLENGTH;
     eng->enc_cfg.frameIntervalP = 1; // No B-frames (zero reorder delay)
 
-    // Strictly bounded VBR with bitrate-adaptive maxQP so congestion control actually drains queues!
-    apply_rc_params(&eng->enc_cfg.rcParams, cfg->bitrate_bps, cfg->fps);
+    // Strictly bounded CBR (--ull) or VBR with bitrate-adaptive maxQP so congestion control drains queues!
+    apply_rc_params(&eng->enc_cfg.rcParams, cfg->bitrate_bps, cfg->fps, eng->low_latency);
     eng->enc_cfg.rcParams.enableLookahead = 0;
     eng->enc_cfg.rcParams.multiPass = NV_ENC_MULTI_PASS_DISABLED;
     // Keep Spatial/Temporal AQ OFF so NVENC runs 100% on dedicated fixed-function NVENC silicon
@@ -651,7 +666,7 @@ bool qr_engine_reacquire_duplication(QrServerEngine *eng) {
 bool qr_engine_set_bitrate(QrServerEngine *eng, uint32_t new_bitrate_bps) {
     if (!eng || !eng->encoder || eng->pending_input) return false;
     const NV_ENC_RC_PARAMS previous = eng->enc_cfg.rcParams;
-    apply_rc_params(&eng->enc_cfg.rcParams, new_bitrate_bps, eng->fps);
+    apply_rc_params(&eng->enc_cfg.rcParams, new_bitrate_bps, eng->fps, eng->low_latency);
 
     NV_ENC_RECONFIGURE_PARAMS rec;
     memset(&rec, 0, sizeof(rec));
@@ -664,6 +679,45 @@ bool qr_engine_set_bitrate(QrServerEngine *eng, uint32_t new_bitrate_bps) {
         return false;
     }
     eng->bitrate_bps = new_bitrate_bps;
+    return true;
+}
+
+bool qr_engine_set_low_latency(QrServerEngine *eng, bool low_latency) {
+    if (!eng || !eng->d3d_dev || eng->pending_input) return false;
+    if (eng->low_latency == low_latency && eng->encoder != NULL) return true;
+    eng->low_latency = low_latency;
+    if (!eng->encoder) return true;
+
+    // Try zero-IDR live reconfigure first; if NVENC requires re-init for VBR <-> CBR, recreate cleanly
+    const NV_ENC_RC_PARAMS previous = eng->enc_cfg.rcParams;
+    apply_rc_params(&eng->enc_cfg.rcParams, eng->bitrate_bps, eng->fps, low_latency);
+    NV_ENC_RECONFIGURE_PARAMS rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.version            = NV_ENC_RECONFIGURE_PARAMS_VER;
+    rec.reInitEncodeParams = eng->init_params;
+    if (eng->nv.nvEncReconfigureEncoder(eng->encoder, &rec) == NV_ENC_SUCCESS) {
+        fprintf(stderr, "[server] NVENC RC mode -> %s\n", low_latency ? "CBR 1.2f-VBV (ULL zero-flick-burst)" : "VBR (Standard)");
+        return true;
+    }
+    eng->enc_cfg.rcParams = previous;
+    destroy_nvenc_session(eng);
+    QrEncoderConfig cfg = {
+        .width       = eng->width,
+        .height      = eng->height,
+        .fps         = eng->fps,
+        .bitrate_bps = eng->bitrate_bps,
+        .chroma_444  = eng->chroma_444,
+        .num_slices  = eng->num_slices,
+    };
+    if (!init_nvenc(eng, &cfg)) {
+        eng->low_latency = !low_latency;
+        destroy_nvenc_session(eng);
+        (void)init_nvenc(eng, &cfg);
+        eng->frame_idx = 0;
+        return false;
+    }
+    eng->frame_idx = 0;
+    fprintf(stderr, "[server] NVENC RC mode -> %s (reinit)\n", low_latency ? "CBR 1.2f-VBV (ULL zero-flick-burst)" : "VBR (Standard)");
     return true;
 }
 
